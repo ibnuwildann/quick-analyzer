@@ -18,9 +18,10 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-if (-not ('QuickAnalyzerV3.NativeHelper' -as [type])) {
+if (-not ('QuickAnalyzerV4.NativeHelper' -as [type])) {
     $csharpSource = @'
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -32,7 +33,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-namespace QuickAnalyzerV3
+namespace QuickAnalyzerV4
 {
     public class HttpResult
     {
@@ -40,6 +41,35 @@ namespace QuickAnalyzerV3
         public int StatusCode { get; set; }
         public string Body { get; set; }
         public string ErrorMessage { get; set; }
+    }
+
+    public class ModelHealth
+    {
+        public string Model { get; set; }
+        public string State { get; set; }
+        public int StatusCode { get; set; }
+        public int LatencyMs { get; set; }
+        public string Label { get; set; }
+        public int OriginalOrder { get; set; }
+    }
+
+    public class ModelComboItem
+    {
+        public string ModelId { get; set; }
+        public string Display { get; set; }
+        public string State { get; set; }
+
+        public ModelComboItem(string modelId, string display, string state)
+        {
+            this.ModelId = modelId;
+            this.Display = display;
+            this.State = state;
+        }
+
+        public override string ToString()
+        {
+            return this.Display;
+        }
     }
 
     public static class NativeHelper
@@ -190,6 +220,146 @@ namespace QuickAnalyzerV3
                     res.ErrorMessage = ex.Message;
                 }
                 return res;
+            });
+        }
+
+        private static ModelHealth ProbeSingleModel(string apiKey, string model, int order)
+        {
+            ModelHealth mh = new ModelHealth();
+            mh.Model = model;
+            mh.OriginalOrder = order;
+
+            Stopwatch sw = Stopwatch.StartNew();
+            try
+            {
+                bool useGenContent =
+                    model.StartsWith("gemma-", StringComparison.OrdinalIgnoreCase) ||
+                    model.StartsWith("gemini-2.5-", StringComparison.OrdinalIgnoreCase);
+
+                string url;
+                string jsonBody;
+                if (useGenContent)
+                {
+                    url = string.Format("https://generativelanguage.googleapis.com/v1beta/models/{0}:generateContent", model);
+                    jsonBody = "{\"contents\":[{\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":2}}";
+                }
+                else
+                {
+                    url = "https://generativelanguage.googleapis.com/v1beta/interactions";
+                    jsonBody = string.Format("{{\"model\":\"{0}\",\"store\":false,\"input\":\"hi\",\"generation_config\":{{\"max_output_tokens\":5}}}}", model);
+                }
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = 7500;
+                req.ReadWriteTimeout = 7500;
+                req.KeepAlive = false;
+                req.Headers.Add("x-goog-api-key", apiKey);
+                if (!useGenContent)
+                {
+                    req.Headers.Add("Api-Revision", "2026-05-20");
+                }
+
+                byte[] payloadBytes = Encoding.UTF8.GetBytes(jsonBody);
+                req.ContentLength = payloadBytes.Length;
+                using (Stream reqStream = req.GetRequestStream())
+                {
+                    reqStream.Write(payloadBytes, 0, payloadBytes.Length);
+                }
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    mh.StatusCode = (int)resp.StatusCode;
+                }
+                sw.Stop();
+                mh.LatencyMs = (int)sw.ElapsedMilliseconds;
+                mh.State = "READY";
+                mh.Label = string.Format("[READY] {0} ({1:0.0}s)", model, mh.LatencyMs / 1000.0);
+            }
+            catch (WebException wex)
+            {
+                sw.Stop();
+                mh.LatencyMs = (int)sw.ElapsedMilliseconds;
+                int code = 0;
+                if (wex.Response != null)
+                {
+                    try
+                    {
+                        HttpWebResponse errResp = (HttpWebResponse)wex.Response;
+                        code = (int)errResp.StatusCode;
+                        errResp.Close();
+                    }
+                    catch { }
+                }
+                mh.StatusCode = code;
+
+                if (code == 429)
+                {
+                    mh.State = "LIMIT";
+                    mh.Label = string.Format("[LIMIT] {0} (429)", model);
+                }
+                else if (code == 500 || code == 502 || code == 503 || code == 504)
+                {
+                    mh.State = "BUSY";
+                    mh.Label = string.Format("[SIBUK] {0} ({1})", model, code);
+                }
+                else if (code == 0)
+                {
+                    mh.State = "BUSY";
+                    mh.Label = string.Format("[SIBUK] {0} (Timeout)", model);
+                }
+                else
+                {
+                    mh.State = "OFF";
+                    mh.Label = string.Format("[OFF] {0} ({1})", model, code);
+                }
+            }
+            catch
+            {
+                sw.Stop();
+                mh.LatencyMs = (int)sw.ElapsedMilliseconds;
+                mh.StatusCode = 0;
+                mh.State = "OFF";
+                mh.Label = string.Format("[OFF] {0} (Err)", model);
+            }
+            return mh;
+        }
+
+        public static Task<ModelHealth[]> CheckModelsAsync(string apiKey, string[] models)
+        {
+            try
+            {
+                ServicePointManager.DefaultConnectionLimit = 32;
+            }
+            catch { }
+
+            return Task<ModelHealth[]>.Factory.StartNew(delegate()
+            {
+                if (models == null || models.Length == 0)
+                {
+                    return new ModelHealth[0];
+                }
+
+                Task<ModelHealth>[] tasks = new Task<ModelHealth>[models.Length];
+                for (int i = 0; i < models.Length; i++)
+                {
+                    int capturedIdx = i;
+                    string capturedModel = models[i];
+                    tasks[i] = Task<ModelHealth>.Factory.StartNew(delegate()
+                    {
+                        return ProbeSingleModel(apiKey, capturedModel, capturedIdx);
+                    });
+                }
+
+                Task.WaitAll(tasks);
+
+                ModelHealth[] results = new ModelHealth[models.Length];
+                for (int i = 0; i < models.Length; i++)
+                {
+                    results[i] = tasks[i].Result;
+                }
+                return results;
             });
         }
     }
@@ -509,19 +679,21 @@ namespace QuickAnalyzerV3
     Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing')
 }
 
-[QuickAnalyzerV3.NativeHelper]::EnableDpiAwareness()
+[QuickAnalyzerV4.NativeHelper]::EnableDpiAwareness()
 
 $freeTierModels = @(
     'gemini-4-hydrogen'
     'gemini-3.8-flash'
+    'gemini-3.7-flash'
     'gemini-3.6-flash'
+    'gemini-3.5-flash'
     'gemini-3.5-flash-lite'
     'gemini-3.1-flash-lite'
     'gemini-3-flash-preview'
+    'gemini-flash-lite-latest'
     'gemini-robotics-er-2-preview'
-    'gemma-4-31b-it'
     'gemma-4-26b-a4b-it'
-    'gemini-2.5-pro'
+    'gemma-4-31b-it'
     'gemini-2.5-flash'
     'gemini-2.5-flash-lite'
 )
@@ -579,7 +751,7 @@ function Show-ApiKeyDialog {
     $btnPaste.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
     $btnPaste.FlatAppearance.BorderSize = 0
     $btnPaste.Add_Click({
-        $clip = [QuickAnalyzerV3.NativeHelper]::GetClipboardText()
+        $clip = [QuickAnalyzerV4.NativeHelper]::GetClipboardText()
         if (-not [string]::IsNullOrWhiteSpace($clip)) {
             $txtKey.Text = $clip.Trim()
         }
@@ -629,7 +801,7 @@ function Show-ApiKeyDialog {
     $dlg.CancelButton = $btnCancel
 
     $dlg.Add_Shown({
-        [QuickAnalyzerV3.NativeHelper]::SetCueBanner($txtKey.Handle, 'Paste Gemini API Key...')
+        [QuickAnalyzerV4.NativeHelper]::SetCueBanner($txtKey.Handle, 'Paste Gemini API Key...')
         $txtKey.Focus()
     })
 
@@ -664,7 +836,7 @@ function Start-GeminiAnalysisTask {
         $CustomPrompt.Trim()
     }
 
-    if ($Model -like 'gemma-*') {
+    if ($Model -like 'gemma-*' -or $Model -like 'gemini-2.5-*') {
         $payloadObj = @{
             contents = @(
                 @{
@@ -703,13 +875,13 @@ function Start-GeminiAnalysisTask {
     }
 
     $jsonBody = $payloadObj | ConvertTo-Json -Depth 10 -Compress
-    return [QuickAnalyzerV3.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
+    return [QuickAnalyzerV4.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
 }
 
 function Parse-GeminiResponse {
     param(
         [Parameter(Mandatory = $true)]
-        [QuickAnalyzerV3.HttpResult]$Result
+        [QuickAnalyzerV4.HttpResult]$Result
     )
 
     if ($Result.Success) {
@@ -750,7 +922,7 @@ function Parse-GeminiResponse {
                 }
             }
 
-            # generateContent format (candidates -> content -> parts, used by Gemma)
+            # generateContent format (candidates -> content -> parts, used by Gemma & Gemini 2.5)
             if ($texts.Count -eq 0 -and $parsed.PSObject.Properties['candidates'] -and $parsed.candidates -and $parsed.candidates.Count -gt 0) {
                 $parts = $parsed.candidates[0].content.parts
                 foreach ($part in $parts) {
@@ -804,28 +976,42 @@ if ($env:QUICK_ANALYZER_DRYRUN -eq '1') {
     return
 }
 
-# --- Startup: Prompt for RAM-only Gemini API Key ---
-$initialKey = Show-ApiKeyDialog
+# --- Startup: Read GEMINI_API_KEY from env or prompt RAM-only ---
+$initialKey = $env:GEMINI_API_KEY
+if ([string]::IsNullOrWhiteSpace($initialKey)) {
+    $initialKey = [System.Environment]::GetEnvironmentVariable('GEMINI_API_KEY', [System.EnvironmentVariableTarget]::User)
+}
+if ([string]::IsNullOrWhiteSpace($initialKey)) {
+    $initialKey = [System.Environment]::GetEnvironmentVariable('GEMINI_API_KEY', [System.EnvironmentVariableTarget]::Machine)
+}
+if ([string]::IsNullOrWhiteSpace($initialKey)) {
+    $initialKey = Show-ApiKeyDialog
+}
 if ([string]::IsNullOrWhiteSpace($initialKey)) {
     return
 }
 
 $state = [hashtable]::Synchronized(@{
-    ApiKey          = $initialKey
+    ApiKey          = $initialKey.Trim()
     LastImageBase64 = $null
     CurrentTask     = $null
+    CheckTask       = $null
     RequestStarted  = $null
     IsCapturing     = $false
+    UpdatingModels  = $false
 })
 $initialKey = $null
+
+$bulletChar = [string][char]0x2022
+$refreshChar = [string][char]0x21BB
 
 # --- Build Compact Floating Main Window ---
 $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $winW = 320
 $winH = 215
 
-$form = New-Object QuickAnalyzerV3.HotkeyMainForm
-$form.Text = 'Quick Analyzer • Siap'
+$form = New-Object QuickAnalyzerV4.HotkeyMainForm
+$form.Text = "Quick Analyzer $bulletChar Cek model..."
 $form.Size = New-Object System.Drawing.Size($winW, $winH)
 $form.MinimumSize = New-Object System.Drawing.Size(270, 165)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
@@ -845,7 +1031,7 @@ $pnlTop.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $btnCapture = New-Object System.Windows.Forms.Button
 $btnCapture.Text = 'Capture (PrtSc)'
 $btnCapture.Location = New-Object System.Drawing.Point(6, 4)
-$btnCapture.Size = New-Object System.Drawing.Size(98, 24)
+$btnCapture.Size = New-Object System.Drawing.Size(94, 24)
 $btnCapture.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCapture.BackColor = [System.Drawing.Color]::FromArgb(2, 132, 199)
 $btnCapture.ForeColor = [System.Drawing.Color]::White
@@ -855,25 +1041,38 @@ $pnlTop.Controls.Add($btnCapture)
 
 $cmbModel = New-Object System.Windows.Forms.ComboBox
 $cmbModel.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbModel.Location = New-Object System.Drawing.Point(108, 4)
-$cmbModel.Size = New-Object System.Drawing.Size(($form.ClientSize.Width - 166), 24)
+$cmbModel.Location = New-Object System.Drawing.Point(104, 4)
+$cmbModel.Size = New-Object System.Drawing.Size(($form.ClientSize.Width - 186), 24)
 $cmbModel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-$cmbModel.DropDownWidth = 230
-$cmbModel.MaxDropDownItems = 12
+$cmbModel.DropDownWidth = 275
+$cmbModel.MaxDropDownItems = 14
 $cmbModel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $cmbModel.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 $cmbModel.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $cmbModel.Font = New-Object System.Drawing.Font('Segoe UI', 8.25)
 foreach ($m in $freeTierModels) {
-    [void]$cmbModel.Items.Add($m)
+    $item = New-Object QuickAnalyzerV4.ModelComboItem($m, "[CEK...] $m", 'PENDING')
+    [void]$cmbModel.Items.Add($item)
 }
 $cmbModel.SelectedIndex = 0
 $pnlTop.Controls.Add($cmbModel)
 
+$btnCheck = New-Object System.Windows.Forms.Button
+$btnCheck.Text = $refreshChar
+$btnCheck.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 78), 4)
+$btnCheck.Size = New-Object System.Drawing.Size(24, 24)
+$btnCheck.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+$btnCheck.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnCheck.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+$btnCheck.ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
+$btnCheck.Font = New-Object System.Drawing.Font('Segoe UI', 9, [System.Drawing.FontStyle]::Bold)
+$btnCheck.FlatAppearance.BorderSize = 0
+$pnlTop.Controls.Add($btnCheck)
+
 $btnCopy = New-Object System.Windows.Forms.Button
 $btnCopy.Text = 'Copy'
-$btnCopy.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 52), 4)
-$btnCopy.Size = New-Object System.Drawing.Size(46, 24)
+$btnCopy.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 50), 4)
+$btnCopy.Size = New-Object System.Drawing.Size(44, 24)
 $btnCopy.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
 $btnCopy.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCopy.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
@@ -914,7 +1113,7 @@ $txtAnswer.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $txtAnswer.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 $txtAnswer.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $txtAnswer.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-$txtAnswer.Text = "Tekan PrtSc atau klik Capture.`r`nPilih model Free Tier di bar atas bila kuota salah satu model sedang limit."
+$txtAnswer.Text = "Tekan PrtSc atau klik Capture.`r`nSedang mengecek model Free Tier yang ready..."
 $pnlBody.Controls.Add($txtAnswer)
 
 $form.Controls.Add($pnlBody)
@@ -924,14 +1123,100 @@ $form.Controls.Add($pnlBottom)
 $pollTimer = New-Object System.Windows.Forms.Timer
 $pollTimer.Interval = 100
 
+$checkTimer = New-Object System.Windows.Forms.Timer
+$checkTimer.Interval = 100
+
+$startModelCheck = {
+    if ($state.CheckTask -ne $null -and -not $state.CheckTask.IsCompleted) { return }
+    $form.Text = "Quick Analyzer $bulletChar Cek model..."
+    $btnCheck.Enabled = $false
+    $state.CheckTask = [QuickAnalyzerV4.NativeHelper]::CheckModelsAsync($state.ApiKey, [string[]]$freeTierModels)
+    $checkTimer.Start()
+}
+
+$checkTimer.Add_Tick({
+    if ($state.CheckTask -eq $null -or -not $state.CheckTask.IsCompleted) { return }
+    $checkTimer.Stop()
+
+    try {
+        $results = $state.CheckTask.Result
+    }
+    catch {
+        $state.CheckTask = $null
+        $btnCheck.Enabled = $true
+        $form.Text = "Quick Analyzer $bulletChar Cek gagal"
+        return
+    }
+    $state.CheckTask = $null
+
+    $prevSelected = $null
+    if ($cmbModel.SelectedItem -is [QuickAnalyzerV4.ModelComboItem]) {
+        $prevSelected = ([QuickAnalyzerV4.ModelComboItem]$cmbModel.SelectedItem).ModelId
+    }
+
+    $rankMap = @{ 'READY' = 0; 'BUSY' = 1; 'LIMIT' = 2; 'OFF' = 3 }
+    $sorted = $results | Sort-Object @{ Expression = { $rankMap[$_.State] } }, @{ Expression = { $_.OriginalOrder } }
+
+    $readyCount = ($results | Where-Object { $_.State -eq 'READY' }).Count
+
+    $state.UpdatingModels = $true
+    try {
+        $cmbModel.BeginUpdate()
+        $cmbModel.Items.Clear()
+        $keepIndex = -1
+        $firstReadyIndex = -1
+        $idx = 0
+        foreach ($r in $sorted) {
+            $item = New-Object QuickAnalyzerV4.ModelComboItem($r.Model, $r.Label, $r.State)
+            [void]$cmbModel.Items.Add($item)
+            if ($firstReadyIndex -lt 0 -and $r.State -eq 'READY') {
+                $firstReadyIndex = $idx
+            }
+            if ($r.Model -eq $prevSelected -and $r.State -eq 'READY') {
+                $keepIndex = $idx
+            }
+            $idx++
+        }
+
+        if ($keepIndex -ge 0) {
+            $cmbModel.SelectedIndex = $keepIndex
+        }
+        elseif ($firstReadyIndex -ge 0) {
+            $cmbModel.SelectedIndex = $firstReadyIndex
+        }
+        elseif ($cmbModel.Items.Count -gt 0) {
+            $cmbModel.SelectedIndex = 0
+        }
+        $cmbModel.EndUpdate()
+    }
+    finally {
+        $state.UpdatingModels = $false
+    }
+
+    $btnCheck.Enabled = $true
+    $form.Text = "Quick Analyzer $bulletChar $readyCount/$($results.Length) Ready"
+
+    if ($null -eq $state.LastImageBase64 -and ($state.CurrentTask -eq $null)) {
+        $activeItem = [QuickAnalyzerV4.ModelComboItem]$cmbModel.SelectedItem
+        $readyList = ($sorted | Where-Object { $_.State -eq 'READY' } | ForEach-Object { $_.Model }) -join ', '
+        if ([string]::IsNullOrEmpty($readyList)) {
+            $txtAnswer.Text = "Tekan PrtSc atau klik Capture.`r`nBelum ada model READY (cek koneksi atau klik tombol refresh)."
+        }
+        else {
+            $txtAnswer.Text = "Tekan PrtSc atau klik Capture.`r`nModel aktif: $($activeItem.ModelId)`r`nReady ($readyCount): $readyList"
+        }
+    }
+})
+
 $submitAnalysis = {
     if ([string]::IsNullOrWhiteSpace($state.LastImageBase64)) { return }
     if ($state.CurrentTask -ne $null -and -not $state.CurrentTask.IsCompleted) { return }
 
-    $selectedModel = [string]$cmbModel.SelectedItem
-    $form.Text = 'Quick Analyzer • Analisis...'
+    $selectedModel = ([QuickAnalyzerV4.ModelComboItem]$cmbModel.SelectedItem).ModelId
+    $form.Text = "Quick Analyzer $bulletChar Analisis..."
     $btnCapture.Enabled = $false
     $cmbModel.Enabled = $false
+    $btnCheck.Enabled = $false
     $btnCopy.Enabled = $false
     $txtAnswer.Text = "Mengirim ke $selectedModel..."
 
@@ -956,16 +1241,17 @@ $pollTimer.Add_Tick({
     $parsed = Parse-GeminiResponse -Result $res
     $btnCapture.Enabled = $true
     $cmbModel.Enabled = $true
+    $btnCheck.Enabled = $true
 
     if ($parsed.Ok) {
         $txtAnswer.Text = ($parsed.Text -replace "\r?\n", "`r`n")
         $btnCopy.Enabled = $true
-        $form.Text = ("Quick Analyzer • {0:N1} dtk" -f $elapsed)
+        $form.Text = ("Quick Analyzer $bulletChar {0:N1} dtk" -f $elapsed)
     }
     else {
         $txtAnswer.Text = "Error: $($parsed.Error)"
         $btnCopy.Enabled = $false
-        $form.Text = 'Quick Analyzer • Error'
+        $form.Text = "Quick Analyzer $bulletChar Error"
     }
 })
 
@@ -993,7 +1279,7 @@ $invokeCapture = {
                 $g.Dispose()
             }
 
-            $overlay = New-Object QuickAnalyzerV3.SnipOverlayForm($screenBmp, $vBounds)
+            $overlay = New-Object QuickAnalyzerV4.SnipOverlayForm($screenBmp, $vBounds)
             try {
                 $dlgResult = $overlay.ShowDialog()
                 if ($dlgResult -eq [System.Windows.Forms.DialogResult]::OK -and $null -ne $overlay.SelectedBitmap) {
@@ -1032,8 +1318,10 @@ $invokeCapture = {
 }
 
 $btnCapture.Add_Click($invokeCapture)
+$btnCheck.Add_Click($startModelCheck)
 
 $cmbModel.Add_SelectedIndexChanged({
+    if ($state.UpdatingModels) { return }
     if ($null -ne $state.LastImageBase64 -and ($state.CurrentTask -eq $null -or $state.CurrentTask.IsCompleted)) {
         & $submitAnalysis
     }
@@ -1050,11 +1338,11 @@ $txtPrompt.Add_KeyDown({
 $btnCopy.Add_Click({
     if (-not [string]::IsNullOrWhiteSpace($txtAnswer.Text)) {
         try {
-            [QuickAnalyzerV3.NativeHelper]::SetClipboardText($txtAnswer.Text)
-            $form.Text = 'Quick Analyzer • Disalin'
+            [QuickAnalyzerV4.NativeHelper]::SetClipboardText($txtAnswer.Text)
+            $form.Text = "Quick Analyzer $bulletChar Disalin"
         }
         catch {
-            $form.Text = 'Quick Analyzer • Gagal copy'
+            $form.Text = "Quick Analyzer $bulletChar Gagal copy"
         }
     }
 })
@@ -1064,18 +1352,19 @@ $form.Add_HotkeyPressed({
 })
 
 $form.Add_Shown({
-    [QuickAnalyzerV3.NativeHelper]::SetCueBanner($txtPrompt.Handle, 'Instruksi / tanya ulang (Enter)...')
-    if (-not $form.IsHotkeyActive) {
-        $form.Text = 'Quick Analyzer • Klik Capture'
-    }
+    [QuickAnalyzerV4.NativeHelper]::SetCueBanner($txtPrompt.Handle, 'Instruksi / tanya ulang (Enter)...')
+    & $startModelCheck
 })
 
 $form.Add_FormClosed({
     $pollTimer.Stop()
     $pollTimer.Dispose()
+    $checkTimer.Stop()
+    $checkTimer.Dispose()
     $state.ApiKey = $null
     $state.LastImageBase64 = $null
     $state.CurrentTask = $null
+    $state.CheckTask = $null
     [GC]::Collect()
 })
 

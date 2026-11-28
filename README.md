@@ -1,6 +1,6 @@
 # Quick Analyzer (Gemini Screen Analyzer)
 
-Tool analisis layar (*screen analyzer*) super ringan dan minimalis untuk Windows. Jalankan satu perintah PowerShell, tekan **`PrtSc`**, *drag* area layar, dan langsung dapatkan jawaban dari model **Free Tier Google AI Studio** (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemma-4`, dll).
+Tool analisis layar (*screen analyzer*) super ringan dan minimalis untuk Windows. Jalankan satu perintah PowerShell, tekan **`PrtSc`**, *drag* area layar, dan langsung dapatkan jawaban dari model **Free Tier Google AI Studio**.
 
 ## Jalankan Langsung via PowerShell (`irm`)
 
@@ -8,39 +8,41 @@ Tool analisis layar (*screen analyzer*) super ringan dan minimalis untuk Windows
 irm https://raw.githubusercontent.com/ibnuwildann/quick-analyzer/main/run.ps1 | iex
 ```
 
+## Pengaturan API Key (Opsional agar Langsung Jalan)
+
+Secara default, jika `GEMINI_API_KEY` belum ada di Environment Windows, Quick Analyzer akan menampilkan popup input **RAM-only**.
+
+Jika ingin langsung terbuka tanpa mengetik API Key lagi di PC Anda, simpan API Key ke User Environment Windows:
+
+```powershell
+[Environment]::SetEnvironmentVariable('GEMINI_API_KEY', 'API_KEY_ANDA', 'User')
+```
+
+*(Anda dapat membuat API Key gratis di [aistudio.google.com/apikey](https://aistudio.google.com/apikey)).*
+
 ## Fitur Utama
 
+- **Model Ready Checker Otomatis (`↻`)**: Saat aplikasi dibuka (atau saat tombol `↻` diklik), seluruh model Free Tier dicek secara paralel dan diberi label `[READY]`, `[SIBUK]`, `[LIMIT]`, atau `[OFF]`. Model yang siap langsung diurutkan ke atas dan dipilih otomatis.
 - **UI Minimalis & Kecil (`320 × 215` px)**: Mengambang di pojok kanan bawah (*Always-on-Top*) tanpa mengganggu layar kerja.
 - **Hotkey `PrtSc` (Print Screen)**: Cukup tekan tombol `PrtSc` kapan saja untuk mulai *capture* (dilengkapi *keyboard hook fallback* agar tetap bekerja di Windows 11).
-- **Semua Model Free Tier Siap Pilih**: Dropdown model di bar atas memudahkan ganti model secara instan (dan otomatis menganalisis ulang gambar terakhir) jika kuota salah satu model sedang mencapai limit.
-- **Dukungan Dual Endpoint Otomatis**: Menggunakan **Gemini Interactions API** (`/v1beta/interactions`) untuk model `gemini-*` dan `:generateContent` untuk model `gemma-4-*`.
-- **Tanpa Instalasi & Privasi RAM-Only**: API Key dan hasil *screenshot* hanya berada di RAM selama sesi berjalan, tidak pernah ditulis ke disk.
-- **Tanya Ulang Cepat**: Ketik instruksi tambahan di baris input bawah lalu tekan `Enter` untuk menanyakan ulang tangkapan layar terakhir.
+- **Dukungan Dual Endpoint Otomatis**: Menggunakan **Gemini Interactions API** (`/v1beta/interactions`) untuk model Gemini 3/4 dan `:generateContent` untuk model `gemma-4-*` & `gemini-2.5-*`.
+- **Tanya Ulang Cepat**: Ketik instruksi tambahan di baris input bawah lalu tekan `Enter` untuk menanyakan ulang tangkapan layar terakhir, atau pilih model `[READY]` lain di dropdown untuk langsung menganalisis ulang.
 
-## Daftar Model Free Tier
+## Daftar Model Free Tier yang Dicek
 
-### Model Vision/Multimodal di Dropdown Aplikasi
-1. `gemini-4-hydrogen` *(Default — Gemini 4 terbaru)*
-2. `gemini-3.8-flash` *(Stable)*
-3. `gemini-3.6-flash` *(Stable)*
-4. `gemini-3.5-flash-lite` *(Stable — tercepat & irit kuota)*
-5. `gemini-3.1-flash-lite` *(Stable)*
-6. `gemini-3-flash-preview` *(Preview)*
-7. `gemini-robotics-er-2-preview` *(Preview — visual/spatial reasoning)*
-8. `gemma-4-31b-it` *(Open Multimodal Gemma 4 Dense)*
-9. `gemma-4-26b-a4b-it` *(Open Multimodal Gemma 4 MoE)*
-10. `gemini-2.5-pro` *(Legacy Free Tier — akun lama)*
-11. `gemini-2.5-flash` *(Legacy Free Tier — akun lama)*
-12. `gemini-2.5-flash-lite` *(Legacy Free Tier — akun lama)*
+1. `gemini-4-hydrogen`
+2. `gemini-3.8-flash`
+3. `gemini-3.7-flash`
+4. `gemini-3.6-flash`
+5. `gemini-3.5-flash`
+6. `gemini-3.5-flash-lite`
+7. `gemini-3.1-flash-lite`
+8. `gemini-3-flash-preview`
+9. `gemini-flash-lite-latest`
+10. `gemini-robotics-er-2-preview`
+11. `gemma-4-26b-a4b-it`
+12. `gemma-4-31b-it`
+13. `gemini-2.5-flash` *(khusus akun lama yang masih mendapat akses 2.5)*
+14. `gemini-2.5-flash-lite` *(khusus akun lama yang masih mendapat akses 2.5)*
 
-> **Referensi Model Free Tier Non-Vision di AI Studio** *(tidak ditampilkan di dropdown screenshot)*:
-> - **Audio / TTS**: `gemini-3.8-flash-tts`, `gemini-3.8-flash-lite-tts`, `gemini-3.1-flash-tts-preview`, `gemini-2.5-flash-preview-tts`
-> - **Live / Transcribe**: `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, `gemini-3.1-flash-live-preview`, `gemini-3.5-live-translate-preview`, `gemini-3.5-transcribe`, `gemini-3.5-transcribe-live`, `gemini-2.5-flash-native-audio-preview-12-2025`
-> - **Embeddings & Decisions**: `gemini-embedding-2`, `gemini-embedding-001`, `gemini-decision-1`
-
-## Cara Pakai
-
-1. Jalankan perintah `irm` di atas pada PowerShell.
-2. Masukkan **Gemini API Key** (bisa dibuat gratis di [aistudio.google.com/apikey](https://aistudio.google.com/apikey)), lalu klik **Mulai**.
-3. Tekan **`PrtSc`** atau klik **Capture (`PrtSc`)**, lalu *drag* area layar yang ingin dianalisis (`ESC` atau klik kanan untuk batal).
-4. Jawaban langsung tampil di jendela kecil **Quick Analyzer**. Klik **Copy** untuk menyalin jawaban, pilih model lain di dropdown untuk analisis ulang otomatis, atau ketik prompt lanjutan di kolom bawah lalu tekan `Enter`.
+> **Catatan**: Model yang berstatus `503 High Demand` sementara atau `404` pada akun baru otomatis terdeteksi oleh *Ready Checker* sebagai `[SIBUK]` / `[OFF]` dan dilewati agar capture Anda langsung menggunakan model `[READY]`.
