@@ -1,0 +1,818 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Quick Analyzer</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" href="./icon-192.png">
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #0284c7;
+      --accent-light: #38bdf8;
+      --ok: #4ade80;
+      --err: #f87171;
+      --warn: #facc15;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px;
+    }
+    .app {
+      display: flex; flex-direction: column;
+      height: 100dvh; max-width: 560px; margin: 0 auto;
+      padding: max(8px, env(safe-area-inset-top)) 10px max(10px, env(safe-area-inset-bottom));
+      gap: 8px;
+    }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 6px; min-width: 0;
+    }
+    .title { font-weight: 700; font-size: 15px; white-space: nowrap; }
+    .status {
+      font-size: 12px; color: var(--accent-light);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    .status.warn { color: var(--warn); }
+    .btn {
+      border: 0; border-radius: 8px; padding: 8px 11px;
+      font-size: 13px; font-weight: 600; cursor: pointer;
+      background: var(--card); color: var(--text);
+      display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    }
+    .btn:active { opacity: 0.8; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-sm { padding: 6px 9px; font-size: 12px; }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .grow { flex: 1; min-width: 0; }
+    select, input[type="text"], input[type="password"] {
+      width: 100%; background: var(--card); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 13px; outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent-light); }
+    .actions {
+      display: grid; grid-template-columns: 1fr 1fr 0.8fr; gap: 6px;
+    }
+    .preview-bar {
+      display: none; align-items: center; gap: 8px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 5px 8px;
+    }
+    .preview-bar.show { display: flex; }
+    .preview-thumb {
+      width: 40px; height: 40px; border-radius: 6px;
+      object-fit: cover; background: #020617; flex-shrink: 0;
+    }
+    .preview-meta { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); }
+    .answer-wrap {
+      flex: 1; min-height: 0; display: flex; flex-direction: column;
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      overflow: hidden;
+    }
+    .answer-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 10px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted);
+    }
+    .answer-body {
+      flex: 1; overflow-y: auto; padding: 10px 12px;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-size: 14px;
+    }
+    .prompt-bar { display: flex; gap: 6px; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.85);
+      display: none; align-items: center; justify-content: center; padding: 16px; z-index: 40;
+    }
+    .modal-backdrop.show { display: flex; }
+    .modal {
+      width: 100%; max-width: 380px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .modal h3 { margin: 0; font-size: 15px; }
+    .hint { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.4; }
+    .hint a { color: var(--accent-light); text-decoration: none; }
+    .crop-overlay {
+      position: fixed; inset: 0; background: #020617; z-index: 50;
+      display: none; flex-direction: column;
+    }
+    .crop-overlay.show { display: flex; }
+    .crop-top {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: max(10px, env(safe-area-inset-top)) 12px 10px; background: var(--bg);
+      border-bottom: 1px solid var(--border); font-size: 13px;
+    }
+    .crop-stage {
+      flex: 1; position: relative; overflow: hidden; touch-action: none;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #cropCanvas { width: 100%; height: 100%; display: block; touch-action: none; }
+    .crop-bottom {
+      display: flex; gap: 8px; padding: 10px 12px max(12px, env(safe-area-inset-bottom));
+      background: var(--bg); border-top: 1px solid var(--border);
+    }
+    .crop-bottom .btn { flex: 1; padding: 10px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="topbar">
+      <div class="brand">
+        <span class="title">Quick Analyzer</span>
+        <span id="lblStatus" class="status">Siap</span>
+      </div>
+      <button id="btnKey" class="btn btn-sm" type="button">Key</button>
+    </div>
+
+    <div class="row">
+      <select id="selModel" class="grow" aria-label="Pilih Model Free Tier"></select>
+      <button id="btnCheck" class="btn btn-sm" type="button" title="Cek status model">&#8635;</button>
+    </div>
+
+    <div class="actions">
+      <button id="btnCam" class="btn btn-primary" type="button">Kamera</button>
+      <button id="btnFile" class="btn btn-primary" type="button">Galeri / SS</button>
+      <button id="btnPaste" class="btn" type="button">Paste</button>
+    </div>
+
+    <input id="inpCam" type="file" accept="image/*" capture="environment" hidden>
+    <input id="inpFile" type="file" accept="image/*" hidden>
+
+    <div id="previewBar" class="preview-bar">
+      <img id="previewImg" class="preview-thumb" alt="Preview">
+      <div id="previewMeta" class="preview-meta">Gambar siap</div>
+      <button id="btnCrop" class="btn btn-sm" type="button">Crop</button>
+      <button id="btnAnalyze" class="btn btn-sm btn-primary" type="button">Jawab</button>
+    </div>
+
+    <div class="answer-wrap">
+      <div class="answer-head">
+        <span id="lblModelUsed">Jawaban Gemini</span>
+        <button id="btnCopy" class="btn btn-sm" type="button" disabled>Copy</button>
+      </div>
+      <div id="txtAnswer" class="answer-body">Ambil foto atau pilih screenshot dari Galeri.
+
+Tip Android: setelah Install ke Home Screen lewat Chrome, ambil screenshot lalu pilih Share -> Quick Analyzer agar langsung dijawab otomatis.</div>
+    </div>
+
+    <div class="prompt-bar">
+      <input id="txtPrompt" type="text" placeholder="Instruksi / tanya ulang (opsional)...">
+      <button id="btnAsk" class="btn btn-primary" type="button" disabled>Kirim</button>
+    </div>
+  </div>
+
+  <div id="keyModal" class="modal-backdrop">
+    <div class="modal">
+      <h3>Gemini API Key</h3>
+      <p class="hint">Disimpan hanya di browser HP ini (localStorage). Buat key gratis di <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.</p>
+      <div class="row">
+        <input id="inpKey" type="password" placeholder="Paste Gemini API Key...">
+        <button id="btnPasteKey" class="btn btn-sm" type="button">Paste</button>
+      </div>
+      <label class="hint" style="display:flex;align-items:center;gap:6px;">
+        <input id="chkShowKey" type="checkbox"> Tampilkan API Key
+      </label>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="btnDelKey" class="btn btn-sm" type="button" style="margin-right:auto;color:#f87171;">Hapus</button>
+        <button id="btnCloseKey" class="btn btn-sm" type="button">Tutup</button>
+        <button id="btnSaveKey" class="btn btn-sm btn-primary" type="button">Simpan</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="cropOverlay" class="crop-overlay">
+    <div class="crop-top">
+      <span>Geser jari untuk memilih area</span>
+      <span id="cropSize" style="color:var(--accent-light);"></span>
+    </div>
+    <div class="crop-stage">
+      <canvas id="cropCanvas"></canvas>
+    </div>
+    <div class="crop-bottom">
+      <button id="btnCropCancel" class="btn" type="button">Batal</button>
+      <button id="btnCropApply" class="btn btn-primary" type="button">Analisis Crop</button>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const STORAGE_KEY = 'qa_gemini_key';
+      const FREE_MODELS = [
+        'gemini-4-hydrogen',
+        'gemini-3.8-flash',
+        'gemini-3.7-flash',
+        'gemini-3.6-flash',
+        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite',
+        'gemini-3.1-flash-lite',
+        'gemini-3-flash-preview',
+        'gemini-flash-lite-latest',
+        'gemini-robotics-er-2-preview',
+        'gemma-4-26b-a4b-it',
+        'gemma-4-31b-it',
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite'
+      ];
+
+      const SYS_PROMPT =
+        'Kamu adalah asisten analisis layar serbaguna. Analisis tangkapan layar/foto ini dengan teliti dan ringkas. ' +
+        'Jika berisi soal (pilihan ganda, isian, matematika, koding, kuis), berikan JAWABAN LANGSUNG di baris pertama ' +
+        '(misal: "Jawaban: B. ..."), lalu penjelasan singkat. Jika berisi teks, error, atau tampilan aplikasi, ' +
+        'jelaskan inti dan solusinya secara langsung tanpa markdown berlebihan.';
+
+      const el = (id) => document.getElementById(id);
+      const lblStatus = el('lblStatus');
+      const selModel = el('selModel');
+      const btnCheck = el('btnCheck');
+      const btnKey = el('btnKey');
+      const btnCam = el('btnCam');
+      const btnFile = el('btnFile');
+      const btnPaste = el('btnPaste');
+      const inpCam = el('inpCam');
+      const inpFile = el('inpFile');
+      const previewBar = el('previewBar');
+      const previewImg = el('previewImg');
+      const previewMeta = el('previewMeta');
+      const btnCrop = el('btnCrop');
+      const btnAnalyze = el('btnAnalyze');
+      const lblModelUsed = el('lblModelUsed');
+      const btnCopy = el('btnCopy');
+      const txtAnswer = el('txtAnswer');
+      const txtPrompt = el('txtPrompt');
+      const btnAsk = el('btnAsk');
+
+      const keyModal = el('keyModal');
+      const inpKey = el('inpKey');
+      const btnPasteKey = el('btnPasteKey');
+      const chkShowKey = el('chkShowKey');
+      const btnDelKey = el('btnDelKey');
+      const btnCloseKey = el('btnCloseKey');
+      const btnSaveKey = el('btnSaveKey');
+
+      const cropOverlay = el('cropOverlay');
+      const cropCanvas = el('cropCanvas');
+      const cropSize = el('cropSize');
+      const btnCropCancel = el('btnCropCancel');
+      const btnCropApply = el('btnCropApply');
+
+      let apiKey = (localStorage.getItem(STORAGE_KEY) || '').trim();
+      let currentImage = null; // { base64, mime, dataUrl, width, height }
+      let modelStatuses = FREE_MODELS.map((m, idx) => ({
+        model: m, state: 'PENDING', label: '[CEK...] ' + m, order: idx
+      }));
+      let isChecking = false;
+      let isAnalyzing = false;
+      let checkPromise = null;
+
+      function setStatus(text, cls) {
+        lblStatus.textContent = text;
+        lblStatus.className = 'status' + (cls ? ' ' + cls : '');
+      }
+
+      function renderModelSelect(preferKeepReady = true) {
+        const prev = selModel.value;
+        const rank = { READY: 0, BUSY: 1, LIMIT: 2, PENDING: 3, OFF: 4 };
+        const sorted = [...modelStatuses].sort((a, b) => (rank[a.state] - rank[b.state]) || (a.order - b.order));
+        selModel.innerHTML = '';
+        for (const item of sorted) {
+          const opt = document.createElement('option');
+          opt.value = item.model;
+          opt.textContent = item.label;
+          selModel.appendChild(opt);
+        }
+        const prevObj = sorted.find((x) => x.model === prev);
+        if (preferKeepReady && prevObj && prevObj.state === 'READY') {
+          selModel.value = prev;
+        } else {
+          const firstReady = sorted.find((x) => x.state === 'READY');
+          selModel.value = firstReady ? firstReady.model : (sorted[0] ? sorted[0].model : FREE_MODELS[0]);
+        }
+      }
+
+      function usesGenerateContent(model) {
+        return model.startsWith('gemma-') || model.startsWith('gemini-2.5-');
+      }
+
+      async function probeSingleModel(key, model, order) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7500);
+        const start = performance.now();
+        try {
+          const isGen = usesGenerateContent(model);
+          const url = isGen
+            ? 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
+            : 'https://generativelanguage.googleapis.com/v1beta/interactions';
+          const body = isGen
+            ? { contents: [{ parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 2 } }
+            : { model: model, store: false, input: 'hi', generation_config: { max_output_tokens: 5 } };
+
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': key
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal
+          });
+          clearTimeout(timer);
+          const sec = ((performance.now() - start) / 1000).toFixed(1);
+          if (resp.ok) {
+            return { model, state: 'READY', label: '[READY] ' + model + ' (' + sec + 's)', order };
+          }
+          if (resp.status === 429) {
+            return { model, state: 'LIMIT', label: '[LIMIT] ' + model + ' (429)', order };
+          }
+          if (resp.status >= 500) {
+            return { model, state: 'BUSY', label: '[SIBUK] ' + model + ' (' + resp.status + ')', order };
+          }
+          return { model, state: 'OFF', label: '[OFF] ' + model + ' (' + resp.status + ')', order };
+        } catch (err) {
+          clearTimeout(timer);
+          if (err && err.name === 'AbortError') {
+            return { model, state: 'BUSY', label: '[SIBUK] ' + model + ' (Timeout)', order };
+          }
+          return { model, state: 'BUSY', label: '[SIBUK] ' + model + ' (Net)', order };
+        }
+      }
+
+      function checkAllModels() {
+        if (!apiKey) {
+          setStatus('Butuh API Key', 'warn');
+          return Promise.resolve();
+        }
+        if (isChecking && checkPromise) return checkPromise;
+        isChecking = true;
+        btnCheck.disabled = true;
+        setStatus('Cek model...', 'warn');
+
+        checkPromise = Promise.all(
+          FREE_MODELS.map((m, idx) => probeSingleModel(apiKey, m, idx))
+        ).then((results) => {
+          modelStatuses = results;
+          renderModelSelect(true);
+          const readyCount = results.filter((r) => r.state === 'READY').length;
+          setStatus(readyCount + '/' + results.length + ' Ready', readyCount > 0 ? 'ok' : 'err');
+        }).finally(() => {
+          isChecking = false;
+          btnCheck.disabled = false;
+        });
+
+        return checkPromise;
+      }
+
+      function loadBlobIntoCanvas(blob) {
+        return new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(url);
+            const maxDim = 1600;
+            let w = img.naturalWidth;
+            let h = img.naturalHeight;
+            if (w > maxDim || h > maxDim) {
+              const scale = Math.min(maxDim / w, maxDim / h);
+              w = Math.round(w * scale);
+              h = Math.round(h * scale);
+            }
+            const c = document.createElement('canvas');
+            c.width = w;
+            c.height = h;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = c.toDataURL('image/jpeg', 0.88);
+            const base64 = dataUrl.split(',')[1];
+            resolve({ base64, mime: 'image/jpeg', dataUrl, width: w, height: h });
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('Gagal membaca gambar.'));
+          };
+          img.src = url;
+        });
+      }
+
+      async function handleImageBlob(blob, autoRun = true) {
+        try {
+          setStatus('Memuat gambar...', 'warn');
+          currentImage = await loadBlobIntoCanvas(blob);
+          previewImg.src = currentImage.dataUrl;
+          previewMeta.textContent = currentImage.width + 'x' + currentImage.height + ' px';
+          previewBar.classList.add('show');
+          btnAsk.disabled = false;
+          if (autoRun) {
+            if (!apiKey) {
+              openKeyModal();
+              return;
+            }
+            if (isChecking && checkPromise) {
+              await checkPromise;
+            }
+            await analyzeCurrentImage();
+          } else {
+            setStatus('Siap', 'ok');
+          }
+        } catch (err) {
+          setStatus('Gagal muat gambar', 'err');
+          txtAnswer.textContent = 'Error: ' + err.message;
+        }
+      }
+
+      function parseResponseJson(model, data) {
+        if (data && data.status === 'failed') {
+          throw new Error(data.errors ? JSON.stringify(data.errors) : 'Permintaan gagal diproses.');
+        }
+        const texts = [];
+        if (Array.isArray(data && data.steps)) {
+          for (const step of data.steps) {
+            if (step && step.type === 'model_output' && Array.isArray(step.content)) {
+              for (const item of step.content) {
+                if (item && item.type === 'text' && item.text) {
+                  texts.push(item.text);
+                }
+              }
+            }
+          }
+        }
+        if (texts.length === 0 && Array.isArray(data && data.outputs)) {
+          for (const out of data.outputs) {
+            if (out && out.text) texts.push(out.text);
+          }
+        }
+        if (texts.length === 0 && Array.isArray(data && data.candidates) && data.candidates[0]) {
+          const parts = (data.candidates[0].content && data.candidates[0].content.parts) || [];
+          for (const p of parts) {
+            if (p && !p.thought && p.text) texts.push(p.text);
+          }
+        }
+        if (texts.length === 0) {
+          throw new Error('Respons model kosong (' + model + ').');
+        }
+        return texts.join('\n').trim();
+      }
+
+      async function analyzeCurrentImage() {
+        if (!currentImage || isAnalyzing) return;
+        if (!apiKey) {
+          openKeyModal();
+          return;
+        }
+        const model = selModel.value || FREE_MODELS[0];
+        const userPrompt = (txtPrompt.value || '').trim() ||
+          'Analisis gambar ini dan berikan jawaban atau penjelasan terbaik yang langsung ke intinya.';
+
+        isAnalyzing = true;
+        btnAnalyze.disabled = true;
+        btnAsk.disabled = true;
+        btnCopy.disabled = true;
+        selModel.disabled = true;
+        setStatus('Analisis...', 'warn');
+        lblModelUsed.textContent = 'Model: ' + model;
+        txtAnswer.textContent = 'Mengirim ke ' + model + '...';
+
+        const start = performance.now();
+        try {
+          const isGen = usesGenerateContent(model);
+          const url = isGen
+            ? 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent'
+            : 'https://generativelanguage.googleapis.com/v1beta/interactions';
+
+          const payload = isGen
+            ? {
+                contents: [{
+                  parts: [
+                    { text: SYS_PROMPT + '\n\nTugas: ' + userPrompt },
+                    { inline_data: { mime_type: currentImage.mime, data: currentImage.base64 } }
+                  ]
+                }]
+              }
+            : {
+                model: model,
+                store: false,
+                system_instruction: SYS_PROMPT,
+                input: [
+                  { type: 'text', text: userPrompt },
+                  { type: 'image', data: currentImage.base64, mime_type: currentImage.mime }
+                ]
+              };
+
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey
+            },
+            body: JSON.stringify(payload)
+          });
+
+          const rawText = await resp.text();
+          let data = null;
+          try { data = JSON.parse(rawText); } catch (e) {}
+
+          if (!resp.ok) {
+            const msg = (data && data.error && data.error.message) ? data.error.message : ('HTTP ' + resp.status);
+            throw new Error(msg);
+          }
+
+          const answer = parseResponseJson(model, data);
+          const sec = ((performance.now() - start) / 1000).toFixed(1);
+          txtAnswer.textContent = answer;
+          btnCopy.disabled = false;
+          setStatus(sec + ' dtk', 'ok');
+        } catch (err) {
+          txtAnswer.textContent = 'Error (' + model + '): ' + err.message +
+            '\n\nCoba pilih model [READY] lain di dropdown atas atau klik tombol refresh.';
+          setStatus('Error', 'err');
+        } finally {
+          isAnalyzing = false;
+          btnAnalyze.disabled = false;
+          btnAsk.disabled = !currentImage;
+          selModel.disabled = false;
+        }
+      }
+
+      // --- API Key Modal ---
+      function openKeyModal() {
+        inpKey.value = apiKey;
+        keyModal.classList.add('show');
+        setTimeout(() => inpKey.focus(), 50);
+      }
+
+      function closeKeyModal() {
+        keyModal.classList.remove('show');
+      }
+
+      btnKey.addEventListener('click', openKeyModal);
+      btnCloseKey.addEventListener('click', closeKeyModal);
+      chkShowKey.addEventListener('change', () => {
+        inpKey.type = chkShowKey.checked ? 'text' : 'password';
+      });
+      btnPasteKey.addEventListener('click', async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) inpKey.value = text.trim();
+        } catch (e) {
+          alert('Browser memblokir akses paste otomatis. Silakan tempel manual di kolom.');
+        }
+      });
+      btnDelKey.addEventListener('click', () => {
+        apiKey = '';
+        localStorage.removeItem(STORAGE_KEY);
+        inpKey.value = '';
+        setStatus('Butuh API Key', 'warn');
+        closeKeyModal();
+      });
+      btnSaveKey.addEventListener('click', async () => {
+        const val = inpKey.value.trim();
+        if (!val) {
+          inpKey.focus();
+          return;
+        }
+        apiKey = val;
+        localStorage.setItem(STORAGE_KEY, apiKey);
+        closeKeyModal();
+        await checkAllModels();
+        if (currentImage) {
+          await analyzeCurrentImage();
+        }
+      });
+
+      // --- Inputs & Controls ---
+      btnCheck.addEventListener('click', checkAllModels);
+      btnCam.addEventListener('click', () => inpCam.click());
+      btnFile.addEventListener('click', () => inpFile.click());
+
+      inpCam.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) handleImageBlob(e.target.files[0], true);
+        e.target.value = '';
+      });
+      inpFile.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) handleImageBlob(e.target.files[0], true);
+        e.target.value = '';
+      });
+
+      btnPaste.addEventListener('click', async () => {
+        if (!navigator.clipboard || !navigator.clipboard.read) {
+          setStatus('Gunakan Galeri / SS', 'warn');
+          return;
+        }
+        try {
+          const items = await navigator.clipboard.read();
+          for (const item of items) {
+            const imgType = item.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const blob = await item.getType(imgType);
+              await handleImageBlob(blob, true);
+              return;
+            }
+          }
+          setStatus('Clipboard kosong', 'warn');
+        } catch (err) {
+          setStatus('Izin paste ditolak', 'warn');
+        }
+      });
+
+      window.addEventListener('paste', (e) => {
+        const items = e.clipboardData && e.clipboardData.items;
+        if (!items) return;
+        for (const item of items) {
+          if (item.type && item.type.startsWith('image/')) {
+            const blob = item.getAsFile();
+            if (blob) handleImageBlob(blob, true);
+            break;
+          }
+        }
+      });
+
+      btnAnalyze.addEventListener('click', analyzeCurrentImage);
+      btnAsk.addEventListener('click', analyzeCurrentImage);
+      txtPrompt.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && currentImage) {
+          e.preventDefault();
+          analyzeCurrentImage();
+        }
+      });
+      selModel.addEventListener('change', () => {
+        if (currentImage && !isAnalyzing) {
+          analyzeCurrentImage();
+        }
+      });
+      btnCopy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(txtAnswer.textContent);
+          setStatus('Disalin', 'ok');
+        } catch (e) {
+          setStatus('Gagal copy', 'err');
+        }
+      });
+
+      // --- Touch Crop Overlay ---
+      let cropState = null;
+
+      function drawCropScene() {
+        if (!cropState) return;
+        const { ctx, cw, ch, img, drawX, drawY, drawW, drawH, sel } = cropState;
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.drawImage(img, drawX, drawY, drawW, drawH);
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.58)';
+        ctx.fillRect(0, 0, cw, ch);
+        if (sel && sel.w > 4 && sel.h > 4) {
+          const sx = (sel.x - drawX) * (img.naturalWidth / drawW);
+          const sy = (sel.y - drawY) * (img.naturalHeight / drawH);
+          const sw = sel.w * (img.naturalWidth / drawW);
+          const sh = sel.h * (img.naturalHeight / drawH);
+          ctx.drawImage(img, sx, sy, sw, sh, sel.x, sel.y, sel.w, sel.h);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+          cropSize.textContent = Math.round(sw) + 'x' + Math.round(sh);
+        } else {
+          cropSize.textContent = '';
+        }
+      }
+
+      btnCrop.addEventListener('click', () => {
+        if (!currentImage) return;
+        const img = new Image();
+        img.onload = () => {
+          cropOverlay.classList.add('show');
+          const rect = cropCanvas.getBoundingClientRect();
+          const dpr = window.devicePixelRatio || 1;
+          cropCanvas.width = Math.round(rect.width * dpr);
+          cropCanvas.height = Math.round(rect.height * dpr);
+          const ctx = cropCanvas.getContext('2d');
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+          const drawW = img.naturalWidth * scale;
+          const drawH = img.naturalHeight * scale;
+          const drawX = (rect.width - drawW) / 2;
+          const drawY = (rect.height - drawH) / 2;
+
+          cropState = {
+            ctx, cw: rect.width, ch: rect.height, img, drawX, drawY, drawW, drawH,
+            dragging: false, startX: 0, startY: 0, sel: null
+          };
+          drawCropScene();
+        };
+        img.src = currentImage.dataUrl;
+      });
+
+      function toStagePoint(ev) {
+        const r = cropCanvas.getBoundingClientRect();
+        const x = Math.max(cropState.drawX, Math.min(cropState.drawX + cropState.drawW, ev.clientX - r.left));
+        const y = Math.max(cropState.drawY, Math.min(cropState.drawY + cropState.drawH, ev.clientY - r.top));
+        return { x, y };
+      }
+
+      cropCanvas.addEventListener('pointerdown', (ev) => {
+        if (!cropState) return;
+        cropCanvas.setPointerCapture(ev.pointerId);
+        const pt = toStagePoint(ev);
+        cropState.dragging = true;
+        cropState.startX = pt.x;
+        cropState.startY = pt.y;
+        cropState.sel = { x: pt.x, y: pt.y, w: 0, h: 0 };
+        drawCropScene();
+      });
+
+      cropCanvas.addEventListener('pointermove', (ev) => {
+        if (!cropState || !cropState.dragging) return;
+        const pt = toStagePoint(ev);
+        cropState.sel = {
+          x: Math.min(cropState.startX, pt.x),
+          y: Math.min(cropState.startY, pt.y),
+          w: Math.abs(pt.x - cropState.startX),
+          h: Math.abs(pt.y - cropState.startY)
+        };
+        drawCropScene();
+      });
+
+      cropCanvas.addEventListener('pointerup', () => {
+        if (cropState) cropState.dragging = false;
+      });
+
+      btnCropCancel.addEventListener('click', () => {
+        cropOverlay.classList.remove('show');
+        cropState = null;
+      });
+
+      btnCropApply.addEventListener('click', async () => {
+        if (!cropState || !cropState.sel || cropState.sel.w < 10 || cropState.sel.h < 10) {
+          cropOverlay.classList.remove('show');
+          cropState = null;
+          return;
+        }
+        const { img, drawX, drawY, drawW, drawH, sel } = cropState;
+        const sx = Math.max(0, Math.round((sel.x - drawX) * (img.naturalWidth / drawW)));
+        const sy = Math.max(0, Math.round((sel.y - drawY) * (img.naturalHeight / drawH)));
+        const sw = Math.min(img.naturalWidth - sx, Math.round(sel.w * (img.naturalWidth / drawW)));
+        const sh = Math.min(img.naturalHeight - sy, Math.round(sel.h * (img.naturalHeight / drawH)));
+
+        const out = document.createElement('canvas');
+        out.width = sw;
+        out.height = sh;
+        out.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        cropOverlay.classList.remove('show');
+        cropState = null;
+
+        out.toBlob((blob) => {
+          if (blob) handleImageBlob(blob, true);
+        }, 'image/jpeg', 0.9);
+      });
+
+      // --- Startup & Android Share Target ---
+      async function consumeSharedImageIfAny() {
+        const params = new URLSearchParams(location.search);
+        if (params.get('shared') !== 'ready') return;
+        try {
+          history.replaceState({}, '', './');
+          if (!('caches' in window)) return;
+          const shareCache = await caches.open('qa-shared-v1');
+          const sharedKey = new URL('./__shared_image__', location.href).href;
+          const resp = await shareCache.match(sharedKey);
+          if (resp) {
+            const blob = await resp.blob();
+            await shareCache.delete(sharedKey);
+            if (blob && blob.size > 0) {
+              await handleImageBlob(blob, true);
+            }
+          }
+        } catch (e) {}
+      }
+
+      renderModelSelect(false);
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('./sw.js').catch(() => {});
+        });
+      }
+
+      if (!apiKey) {
+        setStatus('Butuh API Key', 'warn');
+        openKeyModal();
+      } else {
+        checkAllModels();
+      }
+      consumeSharedImageIfAny();
+    })();
+  </script>
+</body>
+</html>
