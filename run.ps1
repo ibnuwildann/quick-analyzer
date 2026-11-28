@@ -18,7 +18,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-if (-not ('QuickAnalyzerV1.NativeHelper' -as [type])) {
+if (-not ('QuickAnalyzerV2.NativeHelper' -as [type])) {
     $csharpSource = @'
 using System;
 using System.Drawing;
@@ -32,7 +32,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-namespace QuickAnalyzerV1
+namespace QuickAnalyzerV2
 {
     public class HttpResult
     {
@@ -44,6 +44,8 @@ namespace QuickAnalyzerV1
 
     public static class NativeHelper
     {
+        private const int EM_SETCUEBANNER = 0x1501;
+
         [DllImport("user32.dll")]
         private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
 
@@ -55,6 +57,9 @@ namespace QuickAnalyzerV1
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
 
         public static void EnableDpiAwareness()
         {
@@ -70,6 +75,16 @@ namespace QuickAnalyzerV1
             {
                 try { SetProcessDPIAware(); } catch { }
             }
+        }
+
+        public static void SetCueBanner(IntPtr handle, string text)
+        {
+            if (handle == IntPtr.Zero || text == null) return;
+            try
+            {
+                SendMessage(handle, EM_SETCUEBANNER, new IntPtr(1), text);
+            }
+            catch { }
         }
 
         public static void SetClipboardText(string text)
@@ -129,6 +144,7 @@ namespace QuickAnalyzerV1
                     req.Timeout = 60000;
                     req.ReadWriteTimeout = 60000;
                     req.Headers.Add("x-goog-api-key", apiKey);
+                    req.Headers.Add("Api-Revision", "2026-05-20");
 
                     byte[] payloadBytes = Encoding.UTF8.GetBytes(jsonBody);
                     req.ContentLength = payloadBytes.Length;
@@ -178,11 +194,106 @@ namespace QuickAnalyzerV1
     public class HotkeyMainForm : Form
     {
         public event EventHandler HotkeyPressed;
+
+        private const int HOTKEY_ID = 1;
+        private const uint MOD_NOREPEAT = 0x4000;
+        private const uint VK_SNAPSHOT = 0x2C;
+
         private const int WM_HOTKEY = 0x0312;
+        private const int WM_CUSTOM_SNAPSHOT = 0x8001;
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_SYSKEYUP = 0x0105;
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        private bool _hotkeyRegistered;
+        private IntPtr _hookId = IntPtr.Zero;
+        private LowLevelKeyboardProc _hookProc;
+        private bool _suppressHotkey;
+
+        public bool IsHotkeyActive
+        {
+            get { return _hotkeyRegistered || _hookId != IntPtr.Zero; }
+        }
+
+        public bool SuppressHotkey
+        {
+            get { return _suppressHotkey; }
+            set { _suppressHotkey = value; }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            CleanupHotkey();
+
+            _hotkeyRegistered = NativeHelper.RegisterHotKey(this.Handle, HOTKEY_ID, MOD_NOREPEAT, VK_SNAPSHOT);
+            if (!_hotkeyRegistered)
+            {
+                _hookProc = new LowLevelKeyboardProc(HookCallback);
+                IntPtr hMod = GetModuleHandle(null);
+                _hookId = SetWindowsHookEx(WH_KEYBOARD_LL, _hookProc, hMod, 0);
+            }
+        }
+
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !_suppressHotkey)
+            {
+                int vkCode = Marshal.ReadInt32(lParam);
+                if (vkCode == (int)VK_SNAPSHOT)
+                {
+                    bool modifierDown =
+                        ((GetAsyncKeyState(0x11) & 0x8000) != 0) ||
+                        ((GetAsyncKeyState(0x12) & 0x8000) != 0) ||
+                        ((GetAsyncKeyState(0x5B) & 0x8000) != 0) ||
+                        ((GetAsyncKeyState(0x5C) & 0x8000) != 0);
+
+                    if (!modifierDown)
+                    {
+                        int msg = wParam.ToInt32();
+                        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+                        {
+                            if (this.IsHandleCreated)
+                            {
+                                PostMessage(this.Handle, WM_CUSTOM_SNAPSHOT, IntPtr.Zero, IntPtr.Zero);
+                            }
+                            return new IntPtr(1);
+                        }
+                        if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
+                        {
+                            return new IntPtr(1);
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(_hookId, nCode, wParam, lParam);
+        }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WM_HOTKEY)
+            if ((m.Msg == WM_HOTKEY || m.Msg == WM_CUSTOM_SNAPSHOT) && !_suppressHotkey)
             {
                 EventHandler handler = HotkeyPressed;
                 if (handler != null)
@@ -191,6 +302,27 @@ namespace QuickAnalyzerV1
                 }
             }
             base.WndProc(ref m);
+        }
+
+        private void CleanupHotkey()
+        {
+            if (_hotkeyRegistered && this.IsHandleCreated)
+            {
+                try { NativeHelper.UnregisterHotKey(this.Handle, HOTKEY_ID); } catch { }
+            }
+            _hotkeyRegistered = false;
+
+            if (_hookId != IntPtr.Zero)
+            {
+                try { UnhookWindowsHookEx(_hookId); } catch { }
+                _hookId = IntPtr.Zero;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            CleanupHotkey();
+            base.Dispose(disposing);
         }
     }
 
@@ -317,32 +449,32 @@ namespace QuickAnalyzerV1
                     g.DrawRectangle(borderPen, _selection);
                 }
 
-                string sizeText = string.Format("{0} x {1}", _selection.Width, _selection.Height);
-                using (Font f = new Font("Segoe UI", 9f, FontStyle.Bold))
+                string sizeText = string.Format("{0}x{1}", _selection.Width, _selection.Height);
+                using (Font f = new Font("Segoe UI", 8.5f, FontStyle.Bold))
                 {
                     SizeF textSize = g.MeasureString(sizeText, f);
                     int badgeX = _selection.X;
-                    int badgeY = _selection.Y - (int)textSize.Height - 8;
+                    int badgeY = _selection.Y - (int)textSize.Height - 6;
                     if (badgeY < 4) badgeY = _selection.Y + 4;
-                    RectangleF badgeRect = new RectangleF(badgeX, badgeY, textSize.Width + 10, textSize.Height + 4);
+                    RectangleF badgeRect = new RectangleF(badgeX, badgeY, textSize.Width + 8, textSize.Height + 3);
                     using (SolidBrush bg = new SolidBrush(Color.FromArgb(220, 15, 23, 42)))
                     using (SolidBrush fg = new SolidBrush(Color.FromArgb(56, 189, 248)))
                     {
                         g.FillRectangle(bg, badgeRect);
-                        g.DrawString(sizeText, f, fg, badgeX + 5, badgeY + 2);
+                        g.DrawString(sizeText, f, fg, badgeX + 4, badgeY + 1);
                     }
                 }
             }
             else
             {
-                string hint = "Drag area layar untuk dianalisis  |  ESC atau Klik Kanan untuk batal";
-                using (Font f = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+                string hint = "Drag area layar  |  ESC batal";
+                using (Font f = new Font("Segoe UI", 9.5f, FontStyle.Bold))
                 {
                     SizeF size = g.MeasureString(hint, f);
                     Rectangle primary = Screen.PrimaryScreen.Bounds;
                     float localCenterX = (primary.Left - this.Left) + (primary.Width / 2f);
-                    float localTopY = (primary.Top - this.Top) + 24f;
-                    RectangleF pill = new RectangleF(localCenterX - (size.Width / 2f) - 16f, localTopY, size.Width + 32f, size.Height + 14f);
+                    float localTopY = (primary.Top - this.Top) + 20f;
+                    RectangleF pill = new RectangleF(localCenterX - (size.Width / 2f) - 14f, localTopY, size.Width + 28f, size.Height + 10f);
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     using (SolidBrush bg = new SolidBrush(Color.FromArgb(225, 15, 23, 42)))
                     using (Pen border = new Pen(Color.FromArgb(56, 189, 248), 1.5f))
@@ -350,7 +482,7 @@ namespace QuickAnalyzerV1
                     {
                         g.FillRectangle(bg, pill);
                         g.DrawRectangle(border, pill.X, pill.Y, pill.Width, pill.Height);
-                        g.DrawString(hint, f, fg, pill.X + 16f, pill.Y + 7f);
+                        g.DrawString(hint, f, fg, pill.X + 14f, pill.Y + 5f);
                     }
                 }
             }
@@ -374,7 +506,7 @@ namespace QuickAnalyzerV1
     Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing')
 }
 
-[QuickAnalyzerV1.NativeHelper]::EnableDpiAwareness()
+[QuickAnalyzerV2.NativeHelper]::EnableDpiAwareness()
 
 function Convert-BitmapToBase64Png {
     param(
@@ -392,13 +524,9 @@ function Convert-BitmapToBase64Png {
 }
 
 function Show-ApiKeyDialog {
-    param(
-        [string]$CurrentKey = ''
-    )
-
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = 'Quick Analyzer - Gemini API Key'
-    $dlg.Size = New-Object System.Drawing.Size(470, 255)
+    $dlg.Text = 'Quick Analyzer - API Key'
+    $dlg.ClientSize = New-Object System.Drawing.Size(340, 100)
     $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $dlg.MaximizeBox = $false
@@ -406,96 +534,61 @@ function Show-ApiKeyDialog {
     $dlg.TopMost = $true
     $dlg.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
     $dlg.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+    $dlg.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
-    $lblTitle = New-Object System.Windows.Forms.Label
-    $lblTitle.Text = 'Masukkan Gemini API Key Anda'
-    $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 11, [System.Drawing.FontStyle]::Bold)
-    $lblTitle.Location = New-Object System.Drawing.Point(18, 16)
-    $lblTitle.AutoSize = $true
-    $dlg.Controls.Add($lblTitle)
-
-    $lblNote = New-Object System.Windows.Forms.Label
-    $lblNote.Text = 'Key hanya disimpan di memori (RAM) selama sesi berjalan dan otomatis hilang saat ditutup.'
-    $lblNote.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
-    $lblNote.Location = New-Object System.Drawing.Point(18, 44)
-    $lblNote.Size = New-Object System.Drawing.Size(420, 34)
-    $dlg.Controls.Add($lblNote)
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = 'Gemini API Key (hanya di RAM sesi ini):'
+    $lbl.ForeColor = [System.Drawing.Color]::FromArgb(148, 163, 184)
+    $lbl.Location = New-Object System.Drawing.Point(12, 10)
+    $lbl.AutoSize = $true
+    $dlg.Controls.Add($lbl)
 
     $txtKey = New-Object System.Windows.Forms.TextBox
-    $txtKey.Location = New-Object System.Drawing.Point(18, 86)
-    $txtKey.Size = New-Object System.Drawing.Size(344, 26)
+    $txtKey.Location = New-Object System.Drawing.Point(12, 32)
+    $txtKey.Size = New-Object System.Drawing.Size(256, 24)
     $txtKey.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
     $txtKey.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
     $txtKey.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
     $txtKey.UseSystemPasswordChar = $true
-    $txtKey.Text = $CurrentKey
     $dlg.Controls.Add($txtKey)
 
     $btnPaste = New-Object System.Windows.Forms.Button
     $btnPaste.Text = 'Paste'
-    $btnPaste.Location = New-Object System.Drawing.Point(368, 85)
-    $btnPaste.Size = New-Object System.Drawing.Size(68, 26)
+    $btnPaste.Location = New-Object System.Drawing.Point(274, 31)
+    $btnPaste.Size = New-Object System.Drawing.Size(54, 24)
     $btnPaste.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btnPaste.BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
     $btnPaste.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
     $btnPaste.FlatAppearance.BorderSize = 0
     $btnPaste.Add_Click({
-        $clip = [QuickAnalyzerV1.NativeHelper]::GetClipboardText()
+        $clip = [QuickAnalyzerV2.NativeHelper]::GetClipboardText()
         if (-not [string]::IsNullOrWhiteSpace($clip)) {
             $txtKey.Text = $clip.Trim()
         }
     })
     $dlg.Controls.Add($btnPaste)
 
-    $chkShow = New-Object System.Windows.Forms.CheckBox
-    $chkShow.Text = 'Tampilkan API Key'
-    $chkShow.Location = New-Object System.Drawing.Point(18, 120)
-    $chkShow.AutoSize = $true
-    $chkShow.ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
-    $chkShow.Add_CheckedChanged({
-        $txtKey.UseSystemPasswordChar = -not $chkShow.Checked
-    })
-    $dlg.Controls.Add($chkShow)
-
-    $lnkGetKey = New-Object System.Windows.Forms.LinkLabel
-    $lnkGetKey.Text = 'Buat key gratis di aistudio.google.com/apikey'
-    $lnkGetKey.Location = New-Object System.Drawing.Point(18, 148)
-    $lnkGetKey.AutoSize = $true
-    $lnkGetKey.LinkColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
-    $lnkGetKey.Add_LinkClicked({
+    $lnkKey = New-Object System.Windows.Forms.LinkLabel
+    $lnkKey.Text = 'aistudio.google.com/apikey'
+    $lnkKey.Location = New-Object System.Drawing.Point(12, 68)
+    $lnkKey.AutoSize = $true
+    $lnkKey.LinkColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
+    $lnkKey.Add_LinkClicked({
         Start-Process 'https://aistudio.google.com/apikey'
     })
-    $dlg.Controls.Add($lnkGetKey)
-
-    $btnCancel = New-Object System.Windows.Forms.Button
-    $btnCancel.Text = 'Batal'
-    $btnCancel.Location = New-Object System.Drawing.Point(254, 178)
-    $btnCancel.Size = New-Object System.Drawing.Size(86, 32)
-    $btnCancel.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
-    $btnCancel.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-    $btnCancel.FlatAppearance.BorderSize = 0
-    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $dlg.Controls.Add($btnCancel)
+    $dlg.Controls.Add($lnkKey)
 
     $btnOk = New-Object System.Windows.Forms.Button
     $btnOk.Text = 'Mulai'
-    $btnOk.Location = New-Object System.Drawing.Point(348, 178)
-    $btnOk.Size = New-Object System.Drawing.Size(88, 32)
+    $btnOk.Location = New-Object System.Drawing.Point(254, 63)
+    $btnOk.Size = New-Object System.Drawing.Size(74, 26)
     $btnOk.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
     $btnOk.BackColor = [System.Drawing.Color]::FromArgb(2, 132, 199)
     $btnOk.ForeColor = [System.Drawing.Color]::White
     $btnOk.FlatAppearance.BorderSize = 0
     $btnOk.Add_Click({
         if ([string]::IsNullOrWhiteSpace($txtKey.Text)) {
-            [System.Windows.Forms.MessageBox]::Show(
-                $dlg,
-                'API Key tidak boleh kosong.',
-                'Quick Analyzer',
-                [System.Windows.Forms.MessageBoxButtons]::OK,
-                [System.Windows.Forms.MessageBoxIcon]::Warning
-            ) | Out-Null
+            $txtKey.Focus()
             return
         }
         $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
@@ -503,10 +596,24 @@ function Show-ApiKeyDialog {
     })
     $dlg.Controls.Add($btnOk)
 
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'Batal'
+    $btnCancel.Location = New-Object System.Drawing.Point(190, 63)
+    $btnCancel.Size = New-Object System.Drawing.Size(58, 26)
+    $btnCancel.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+    $btnCancel.ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
+    $btnCancel.FlatAppearance.BorderSize = 0
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnCancel)
+
     $dlg.AcceptButton = $btnOk
     $dlg.CancelButton = $btnCancel
 
-    $dlg.Add_Shown({ $txtKey.Focus() })
+    $dlg.Add_Shown({
+        [QuickAnalyzerV2.NativeHelper]::SetCueBanner($txtKey.Handle, 'Paste Gemini API Key...')
+        $txtKey.Focus()
+    })
 
     try {
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
@@ -525,13 +632,12 @@ function Start-GeminiAnalysisTask {
         [Parameter(Mandatory = $true)]
         [string]$ApiKey,
         [Parameter(Mandatory = $true)]
-        [string]$Model,
-        [Parameter(Mandatory = $true)]
         [string]$ImageBase64,
-        [string]$CustomPrompt
+        [string]$CustomPrompt,
+        [string]$Model = 'gemini-4-hydrogen'
     )
 
-    $sysPrompt = 'Kamu adalah asisten analisis layar serbaguna. Analisis gambar tangkapan layar yang diberikan dengan teliti. Jika berisi soal (pilihan ganda, isian, matematika, koding, kuis), berikan JAWABAN LANGSUNG secara tegas di baris pertama (misal: "Jawaban: B. ..."), lalu diikuti penjelasan singkat dan jelas. Jika berisi teks, error kode, tabel, atau tampilan aplikasi, jelaskan inti masalah/isinya dan berikan solusi praktis. Gunakan bahasa yang sesuai dengan konteks gambar (utamakan Bahasa Indonesia jika user bertanya dalam Bahasa Indonesia atau jika netral) dengan teks rapi yang mudah dibaca tanpa simbol markdown berlebihan.'
+    $sysPrompt = 'Kamu adalah asisten analisis layar serbaguna. Analisis tangkapan layar ini dengan teliti dan ringkas. Jika berisi soal (pilihan ganda, isian, matematika, koding, kuis), berikan JAWABAN LANGSUNG di baris pertama (misal: "Jawaban: B. ..."), lalu penjelasan singkat. Jika berisi teks, error, atau aplikasi, jelaskan inti dan solusinya secara langsung tanpa markdown berlebihan.'
 
     $userPrompt = if ([string]::IsNullOrWhiteSpace($CustomPrompt)) {
         'Analisis tangkapan layar ini dan berikan jawaban atau penjelasan terbaik yang langsung ke intinya.'
@@ -541,78 +647,84 @@ function Start-GeminiAnalysisTask {
     }
 
     $payloadObj = @{
-        system_instruction = @{
-            parts = @(
-                @{ text = $sysPrompt }
-            )
-        }
-        contents = @(
+        model              = $Model
+        store              = $false
+        system_instruction = $sysPrompt
+        input              = @(
             @{
-                parts = @(
-                    @{ text = $userPrompt }
-                    @{
-                        inline_data = @{
-                            mime_type = 'image/png'
-                            data = $ImageBase64
-                        }
-                    }
-                )
+                type = 'text'
+                text = $userPrompt
+            }
+            @{
+                type      = 'image'
+                data      = $ImageBase64
+                mime_type = 'image/png'
             }
         )
     }
 
     $jsonBody = $payloadObj | ConvertTo-Json -Depth 10 -Compress
-    $url = "https://generativelanguage.googleapis.com/v1beta/models/$($Model):generateContent"
-    return [QuickAnalyzerV1.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
+    $url = 'https://generativelanguage.googleapis.com/v1beta/interactions'
+    return [QuickAnalyzerV2.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
 }
 
 function Parse-GeminiResponse {
     param(
         [Parameter(Mandatory = $true)]
-        [QuickAnalyzerV1.HttpResult]$Result
+        [QuickAnalyzerV2.HttpResult]$Result
     )
 
     if ($Result.Success) {
         try {
             $parsed = $Result.Body | ConvertFrom-Json
-            if ($parsed.candidates -and $parsed.candidates.Count -gt 0) {
-                $parts = $parsed.candidates[0].content.parts
-                $texts = New-Object System.Collections.Generic.List[string]
-                foreach ($part in $parts) {
-                    if ($part.PSObject.Properties['thought'] -and $part.thought -eq $true) {
-                        continue
-                    }
-                    if ($part.PSObject.Properties['text'] -and -not [string]::IsNullOrEmpty($part.text)) {
-                        $texts.Add($part.text)
-                    }
+            if ($parsed.status -eq 'failed') {
+                $failMsg = 'Permintaan gagal diproses oleh Gemini.'
+                if ($parsed.errors) {
+                    $failMsg = ($parsed.errors | ConvertTo-Json -Compress)
                 }
-                if ($texts.Count -gt 0) {
-                    return @{
-                        Ok = $true
-                        Text = ($texts -join "`n").Trim()
-                    }
-                }
-                $finishReason = $parsed.candidates[0].finishReason
                 return @{
-                    Ok = $false
-                    Error = "Gemini tidak mengembalikan teks jawaban (finishReason: $finishReason)."
+                    Ok    = $false
+                    Error = $failMsg
                 }
             }
-            if ($parsed.promptFeedback -and $parsed.promptFeedback.blockReason) {
-                return @{
-                    Ok = $false
-                    Error = "Permintaan diblokir oleh filter keamanan ($($parsed.promptFeedback.blockReason))."
+
+            $texts = New-Object System.Collections.Generic.List[string]
+            if ($parsed.PSObject.Properties['steps'] -and $parsed.steps) {
+                foreach ($step in $parsed.steps) {
+                    if ($step.type -eq 'model_output' -and $step.content) {
+                        foreach ($item in $step.content) {
+                            if ($item.type -eq 'text' -and -not [string]::IsNullOrEmpty($item.text)) {
+                                $texts.Add($item.text)
+                            }
+                        }
+                    }
                 }
             }
+
+            if ($texts.Count -eq 0 -and $parsed.PSObject.Properties['outputs'] -and $parsed.outputs) {
+                foreach ($out in $parsed.outputs) {
+                    if ($out.PSObject.Properties['text'] -and -not [string]::IsNullOrEmpty($out.text)) {
+                        $texts.Add($out.text)
+                    }
+                }
+            }
+
+            if ($texts.Count -gt 0) {
+                return @{
+                    Ok   = $true
+                    Text = ($texts -join "`n").Trim()
+                }
+            }
+
             return @{
-                Ok = $false
-                Error = 'Respons Gemini kosong atau tidak dikenali.'
+                Ok    = $false
+                Error = "Respons Gemini kosong (status: $($parsed.status))."
             }
         }
         catch {
             return @{
-                Ok = $false
-                Error = "Gagal mem-parsing respons JSON: $($_.Exception.Message)"
+                Ok    = $false
+                Error = "Gagal mem-parsing JSON: $($_.Exception.Message)"
             }
         }
     }
@@ -628,7 +740,7 @@ function Parse-GeminiResponse {
             catch { }
         }
         return @{
-            Ok = $false
+            Ok    = $false
             Error = $errMsg
         }
     }
@@ -650,149 +762,84 @@ $state = [hashtable]::Synchronized(@{
     CurrentTask     = $null
     RequestStarted  = $null
     IsCapturing     = $false
-    HotkeyId        = 1
-    HotkeyActive    = $false
 })
 $initialKey = $null
 
-# --- Build Floating Main Window ---
-$form = New-Object QuickAnalyzerV1.HotkeyMainForm
-$form.Text = 'Quick Analyzer (Gemini)'
-$form.Size = New-Object System.Drawing.Size(480, 540)
-$form.MinimumSize = New-Object System.Drawing.Size(390, 420)
-$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+# --- Build Compact Floating Main Window ---
+$workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+$winW = 320
+$winH = 215
+
+$form = New-Object QuickAnalyzerV2.HotkeyMainForm
+$form.Text = 'Quick Analyzer'
+$form.Size = New-Object System.Drawing.Size($winW, $winH)
+$form.MinimumSize = New-Object System.Drawing.Size(260, 160)
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$form.Location = New-Object System.Drawing.Point(($workArea.Right - $winW - 16), ($workArea.Bottom - $winH - 16))
 $form.TopMost = $true
+$form.MaximizeBox = $false
 $form.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 
-# Top bar panel
+# Top compact bar (32px)
 $pnlTop = New-Object System.Windows.Forms.Panel
 $pnlTop.Dock = [System.Windows.Forms.DockStyle]::Top
-$pnlTop.Height = 48
-$pnlTop.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 6)
+$pnlTop.Height = 32
 $pnlTop.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 
 $btnCapture = New-Object System.Windows.Forms.Button
-$btnCapture.Text = 'Capture (Ctrl+Alt+Q)'
-$btnCapture.Location = New-Object System.Drawing.Point(10, 9)
-$btnCapture.Size = New-Object System.Drawing.Size(172, 32)
+$btnCapture.Text = 'Capture (PrtSc)'
+$btnCapture.Location = New-Object System.Drawing.Point(6, 4)
+$btnCapture.Size = New-Object System.Drawing.Size(114, 24)
 $btnCapture.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCapture.BackColor = [System.Drawing.Color]::FromArgb(2, 132, 199)
 $btnCapture.ForeColor = [System.Drawing.Color]::White
-$btnCapture.Font = New-Object System.Drawing.Font('Segoe UI', 9.5, [System.Drawing.FontStyle]::Bold)
+$btnCapture.Font = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
 $btnCapture.FlatAppearance.BorderSize = 0
 $pnlTop.Controls.Add($btnCapture)
 
-$cmbModel = New-Object System.Windows.Forms.ComboBox
-$cmbModel.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$cmbModel.Location = New-Object System.Drawing.Point(190, 11)
-$cmbModel.Size = New-Object System.Drawing.Size(155, 28)
-$cmbModel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-$cmbModel.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$cmbModel.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-[void]$cmbModel.Items.Add('gemini-2.5-flash')
-[void]$cmbModel.Items.Add('gemini-2.5-flash-lite')
-[void]$cmbModel.Items.Add('gemini-2.5-pro')
-$cmbModel.SelectedIndex = 0
-$pnlTop.Controls.Add($cmbModel)
-
-$chkPin = New-Object System.Windows.Forms.CheckBox
-$chkPin.Text = 'Pin'
-$chkPin.Checked = $true
-$chkPin.Location = New-Object System.Drawing.Point(356, 13)
-$chkPin.AutoSize = $true
-$chkPin.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-$chkPin.ForeColor = [System.Drawing.Color]::FromArgb(203, 213, 225)
-$chkPin.Add_CheckedChanged({
-    $form.TopMost = $chkPin.Checked
-})
-$pnlTop.Controls.Add($chkPin)
-
-# Prompt bar panel
-$pnlPrompt = New-Object System.Windows.Forms.Panel
-$pnlPrompt.Dock = [System.Windows.Forms.DockStyle]::Top
-$pnlPrompt.Height = 40
-$pnlPrompt.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
-
-$txtPrompt = New-Object System.Windows.Forms.TextBox
-$txtPrompt.Location = New-Object System.Drawing.Point(10, 6)
-$txtPrompt.Size = New-Object System.Drawing.Size(338, 26)
-$txtPrompt.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-$txtPrompt.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-$txtPrompt.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$txtPrompt.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-$pnlPrompt.Controls.Add($txtPrompt)
-
-$btnReask = New-Object System.Windows.Forms.Button
-$btnReask.Text = 'Tanya Ulang'
-$btnReask.Location = New-Object System.Drawing.Point(354, 5)
-$btnReask.Size = New-Object System.Drawing.Size(100, 27)
-$btnReask.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-$btnReask.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$btnReask.BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
-$btnReask.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$btnReask.FlatAppearance.BorderSize = 0
-$btnReask.Enabled = $false
-$pnlPrompt.Controls.Add($btnReask)
-
-# Hint label panel
-$pnlHint = New-Object System.Windows.Forms.Panel
-$pnlHint.Dock = [System.Windows.Forms.DockStyle]::Top
-$pnlHint.Height = 24
-$pnlHint.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
-
 $lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Text = 'Siap • Klik Capture atau tekan Ctrl+Alt+Q (prompt di atas opsional)'
-$lblStatus.Location = New-Object System.Drawing.Point(10, 2)
-$lblStatus.Size = New-Object System.Drawing.Size(444, 20)
+$lblStatus.Text = 'Siap'
+$lblStatus.Location = New-Object System.Drawing.Point(126, 8)
+$lblStatus.Size = New-Object System.Drawing.Size(120, 18)
 $lblStatus.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
 $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
 $lblStatus.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
-$pnlHint.Controls.Add($lblStatus)
-
-# Bottom bar panel
-$pnlBottom = New-Object System.Windows.Forms.Panel
-$pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
-$pnlBottom.Height = 46
-$pnlBottom.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
+$pnlTop.Controls.Add($lblStatus)
 
 $btnCopy = New-Object System.Windows.Forms.Button
-$btnCopy.Text = 'Copy Jawaban'
-$btnCopy.Location = New-Object System.Drawing.Point(10, 8)
-$btnCopy.Size = New-Object System.Drawing.Size(124, 30)
+$btnCopy.Text = 'Copy'
+$btnCopy.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 56), 4)
+$btnCopy.Size = New-Object System.Drawing.Size(50, 24)
+$btnCopy.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
 $btnCopy.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCopy.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $btnCopy.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$btnCopy.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
 $btnCopy.FlatAppearance.BorderSize = 0
 $btnCopy.Enabled = $false
-$pnlBottom.Controls.Add($btnCopy)
+$pnlTop.Controls.Add($btnCopy)
 
-$btnChangeKey = New-Object System.Windows.Forms.Button
-$btnChangeKey.Text = 'Ganti Key'
-$btnChangeKey.Location = New-Object System.Drawing.Point(142, 8)
-$btnChangeKey.Size = New-Object System.Drawing.Size(96, 30)
-$btnChangeKey.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$btnChangeKey.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
-$btnChangeKey.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$btnChangeKey.FlatAppearance.BorderSize = 0
-$pnlBottom.Controls.Add($btnChangeKey)
+# Bottom 1-line prompt bar (26px)
+$pnlBottom = New-Object System.Windows.Forms.Panel
+$pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
+$pnlBottom.Height = 26
+$pnlBottom.Padding = New-Object System.Windows.Forms.Padding(6, 2, 6, 4)
+$pnlBottom.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 
-$btnClear = New-Object System.Windows.Forms.Button
-$btnClear.Text = 'Bersihkan'
-$btnClear.Location = New-Object System.Drawing.Point(358, 8)
-$btnClear.Size = New-Object System.Drawing.Size(96, 30)
-$btnClear.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-$btnClear.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-$btnClear.BackColor = [System.Drawing.Color]::FromArgb(51, 65, 85)
-$btnClear.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$btnClear.FlatAppearance.BorderSize = 0
-$pnlBottom.Controls.Add($btnClear)
+$txtPrompt = New-Object System.Windows.Forms.TextBox
+$txtPrompt.Dock = [System.Windows.Forms.DockStyle]::Fill
+$txtPrompt.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+$txtPrompt.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$txtPrompt.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$txtPrompt.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+$pnlBottom.Controls.Add($txtPrompt)
 
-# Center Answer Area
+# Center answer box (Fill)
 $pnlBody = New-Object System.Windows.Forms.Panel
 $pnlBody.Dock = [System.Windows.Forms.DockStyle]::Fill
-$pnlBody.Padding = New-Object System.Windows.Forms.Padding(10, 4, 10, 4)
+$pnlBody.Padding = New-Object System.Windows.Forms.Padding(6, 2, 6, 2)
 $pnlBody.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 
 $txtAnswer = New-Object System.Windows.Forms.TextBox
@@ -804,41 +851,30 @@ $txtAnswer.Dock = [System.Windows.Forms.DockStyle]::Fill
 $txtAnswer.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $txtAnswer.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 $txtAnswer.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-$txtAnswer.Font = New-Object System.Drawing.Font('Segoe UI', 10)
-$txtAnswer.Text = "Petunjuk penggunaan:`r`n1. Klik 'Capture (Ctrl+Alt+Q)' untuk memilih area layar.`r`n2. (Opsional) Ketik instruksi khusus di kolom atas sebelum capture atau setelahnya untuk 'Tanya Ulang'.`r`n3. Jawaban dari Gemini akan muncul di sini."
+$txtAnswer.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
+$txtAnswer.Text = "Tekan PrtSc atau klik Capture untuk memilih area layar.`r`nModel: gemini-4-hydrogen"
 $pnlBody.Controls.Add($txtAnswer)
 
-# Add panels in WinForms dock order
 $form.Controls.Add($pnlBody)
-$form.Controls.Add($pnlHint)
-$form.Controls.Add($pnlPrompt)
 $form.Controls.Add($pnlTop)
 $form.Controls.Add($pnlBottom)
 
-# Async polling timer
 $pollTimer = New-Object System.Windows.Forms.Timer
 $pollTimer.Interval = 100
 
 $submitAnalysis = {
-    if ([string]::IsNullOrWhiteSpace($state.LastImageBase64)) {
-        return
-    }
-    if ($state.CurrentTask -ne $null -and -not $state.CurrentTask.IsCompleted) {
-        return
-    }
+    if ([string]::IsNullOrWhiteSpace($state.LastImageBase64)) { return }
+    if ($state.CurrentTask -ne $null -and -not $state.CurrentTask.IsCompleted) { return }
 
-    $selectedModel = [string]$cmbModel.SelectedItem
     $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(250, 204, 21)
-    $lblStatus.Text = "Menganalisis dengan $selectedModel..."
+    $lblStatus.Text = 'Analisis...'
     $btnCapture.Enabled = $false
-    $btnReask.Enabled = $false
     $btnCopy.Enabled = $false
-    $txtAnswer.Text = 'Sedang mengirim gambar ke Gemini dan menunggu jawaban...'
+    $txtAnswer.Text = 'Mengirim ke Gemini...'
 
     $state.RequestStarted = Get-Date
     $state.CurrentTask = Start-GeminiAnalysisTask `
         -ApiKey $state.ApiKey `
-        -Model $selectedModel `
         -ImageBase64 $state.LastImageBase64 `
         -CustomPrompt $txtPrompt.Text
 
@@ -846,9 +882,7 @@ $submitAnalysis = {
 }
 
 $pollTimer.Add_Tick({
-    if ($state.CurrentTask -eq $null -or -not $state.CurrentTask.IsCompleted) {
-        return
-    }
+    if ($state.CurrentTask -eq $null -or -not $state.CurrentTask.IsCompleted) { return }
     $pollTimer.Stop()
 
     $elapsed = ((Get-Date) - $state.RequestStarted).TotalSeconds
@@ -857,20 +891,18 @@ $pollTimer.Add_Tick({
 
     $parsed = Parse-GeminiResponse -Result $res
     $btnCapture.Enabled = $true
-    $btnReask.Enabled = ($null -ne $state.LastImageBase64)
 
     if ($parsed.Ok) {
-        $formatted = $parsed.Text -replace "\r?\n", "`r`n"
-        $txtAnswer.Text = $formatted
+        $txtAnswer.Text = ($parsed.Text -replace "\r?\n", "`r`n")
         $btnCopy.Enabled = $true
         $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
-        $lblStatus.Text = ("Selesai dalam {0:N1} dtk • Siap capture lagi" -f $elapsed)
+        $lblStatus.Text = ("{0:N1} dtk" -f $elapsed)
     }
     else {
         $txtAnswer.Text = "Error: $($parsed.Error)"
         $btnCopy.Enabled = $false
         $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-        $lblStatus.Text = 'Gagal menganalisis • Cek API Key atau koneksi internet'
+        $lblStatus.Text = 'Error'
     }
 })
 
@@ -879,6 +911,7 @@ $invokeCapture = {
     if ($state.CurrentTask -ne $null -and -not $state.CurrentTask.IsCompleted) { return }
 
     $state.IsCapturing = $true
+    $form.SuppressHotkey = $true
     try {
         $wasVisible = $form.Visible
         $form.Hide()
@@ -897,7 +930,7 @@ $invokeCapture = {
                 $g.Dispose()
             }
 
-            $overlay = New-Object QuickAnalyzerV1.SnipOverlayForm($screenBmp, $vBounds)
+            $overlay = New-Object QuickAnalyzerV2.SnipOverlayForm($screenBmp, $vBounds)
             try {
                 $dlgResult = $overlay.ShowDialog()
                 if ($dlgResult -eq [System.Windows.Forms.DialogResult]::OK -and $null -ne $overlay.SelectedBitmap) {
@@ -930,12 +963,12 @@ $invokeCapture = {
         }
     }
     finally {
+        $form.SuppressHotkey = $false
         $state.IsCapturing = $false
     }
 }
 
 $btnCapture.Add_Click($invokeCapture)
-$btnReask.Add_Click($submitAnalysis)
 
 $txtPrompt.Add_KeyDown({
     param($sender, $e)
@@ -948,59 +981,31 @@ $txtPrompt.Add_KeyDown({
 $btnCopy.Add_Click({
     if (-not [string]::IsNullOrWhiteSpace($txtAnswer.Text)) {
         try {
-            [QuickAnalyzerV1.NativeHelper]::SetClipboardText($txtAnswer.Text)
+            [QuickAnalyzerV2.NativeHelper]::SetClipboardText($txtAnswer.Text)
             $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
-            $lblStatus.Text = 'Jawaban berhasil disalin ke clipboard!'
+            $lblStatus.Text = 'Disalin'
         }
         catch {
             $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-            $lblStatus.Text = "Gagal menyalin ke clipboard: $($_.Exception.Message)"
+            $lblStatus.Text = 'Gagal copy'
         }
     }
-})
-
-$btnChangeKey.Add_Click({
-    $newKey = Show-ApiKeyDialog -CurrentKey $state.ApiKey
-    if (-not [string]::IsNullOrWhiteSpace($newKey)) {
-        $state.ApiKey = $newKey
-        $newKey = $null
-        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
-        $lblStatus.Text = 'API Key di memori berhasil diperbarui.'
-    }
-})
-
-$btnClear.Add_Click({
-    $state.LastImageBase64 = $null
-    $btnReask.Enabled = $false
-    $btnCopy.Enabled = $false
-    $txtPrompt.Text = ''
-    $txtAnswer.Text = ''
-    $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
-    $lblStatus.Text = 'Tampilan & cache screenshot di RAM dibersihkan.'
 })
 
 $form.Add_HotkeyPressed({
     & $invokeCapture
 })
 
-$form.Add_HandleCreated({
-    # MOD_ALT (0x1) | MOD_CONTROL (0x2) | MOD_NOREPEAT (0x4000) = 0x4003, VK_Q = 0x51
-    $ok = [QuickAnalyzerV1.NativeHelper]::RegisterHotKey($form.Handle, $state.HotkeyId, 0x4003, 0x51)
-    $state.HotkeyActive = $ok
-    if (-not $ok) {
-        $lblStatus.Text = 'Siap • Klik Capture (hotkey Ctrl+Alt+Q dipakai aplikasi lain)'
+$form.Add_Shown({
+    [QuickAnalyzerV2.NativeHelper]::SetCueBanner($txtPrompt.Handle, 'Instruksi / tanya ulang (Enter)...')
+    if (-not $form.IsHotkeyActive) {
+        $lblStatus.Text = 'Klik Capture'
     }
 })
 
 $form.Add_FormClosed({
     $pollTimer.Stop()
     $pollTimer.Dispose()
-    if ($state.HotkeyActive) {
-        try {
-            [QuickAnalyzerV1.NativeHelper]::UnregisterHotKey($form.Handle, $state.HotkeyId) | Out-Null
-        }
-        catch { }
-    }
     $state.ApiKey = $null
     $state.LastImageBase64 = $null
     $state.CurrentTask = $null
