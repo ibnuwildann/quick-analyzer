@@ -18,7 +18,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-if (-not ('QuickAnalyzerV2.NativeHelper' -as [type])) {
+if (-not ('QuickAnalyzerV3.NativeHelper' -as [type])) {
     $csharpSource = @'
 using System;
 using System.Drawing;
@@ -32,7 +32,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-namespace QuickAnalyzerV2
+namespace QuickAnalyzerV3
 {
     public class HttpResult
     {
@@ -144,7 +144,10 @@ namespace QuickAnalyzerV2
                     req.Timeout = 60000;
                     req.ReadWriteTimeout = 60000;
                     req.Headers.Add("x-goog-api-key", apiKey);
-                    req.Headers.Add("Api-Revision", "2026-05-20");
+                    if (url.IndexOf("/interactions", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        req.Headers.Add("Api-Revision", "2026-05-20");
+                    }
 
                     byte[] payloadBytes = Encoding.UTF8.GetBytes(jsonBody);
                     req.ContentLength = payloadBytes.Length;
@@ -506,7 +509,22 @@ namespace QuickAnalyzerV2
     Add-Type -TypeDefinition $csharpSource -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing')
 }
 
-[QuickAnalyzerV2.NativeHelper]::EnableDpiAwareness()
+[QuickAnalyzerV3.NativeHelper]::EnableDpiAwareness()
+
+$freeTierModels = @(
+    'gemini-4-hydrogen'
+    'gemini-3.8-flash'
+    'gemini-3.6-flash'
+    'gemini-3.5-flash-lite'
+    'gemini-3.1-flash-lite'
+    'gemini-3-flash-preview'
+    'gemini-robotics-er-2-preview'
+    'gemma-4-31b-it'
+    'gemma-4-26b-a4b-it'
+    'gemini-2.5-pro'
+    'gemini-2.5-flash'
+    'gemini-2.5-flash-lite'
+)
 
 function Convert-BitmapToBase64Png {
     param(
@@ -561,7 +579,7 @@ function Show-ApiKeyDialog {
     $btnPaste.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
     $btnPaste.FlatAppearance.BorderSize = 0
     $btnPaste.Add_Click({
-        $clip = [QuickAnalyzerV2.NativeHelper]::GetClipboardText()
+        $clip = [QuickAnalyzerV3.NativeHelper]::GetClipboardText()
         if (-not [string]::IsNullOrWhiteSpace($clip)) {
             $txtKey.Text = $clip.Trim()
         }
@@ -611,7 +629,7 @@ function Show-ApiKeyDialog {
     $dlg.CancelButton = $btnCancel
 
     $dlg.Add_Shown({
-        [QuickAnalyzerV2.NativeHelper]::SetCueBanner($txtKey.Handle, 'Paste Gemini API Key...')
+        [QuickAnalyzerV3.NativeHelper]::SetCueBanner($txtKey.Handle, 'Paste Gemini API Key...')
         $txtKey.Focus()
     })
 
@@ -646,38 +664,58 @@ function Start-GeminiAnalysisTask {
         $CustomPrompt.Trim()
     }
 
-    $payloadObj = @{
-        model              = $Model
-        store              = $false
-        system_instruction = $sysPrompt
-        input              = @(
-            @{
-                type = 'text'
-                text = $userPrompt
-            }
-            @{
-                type      = 'image'
-                data      = $ImageBase64
-                mime_type = 'image/png'
-            }
-        )
+    if ($Model -like 'gemma-*') {
+        $payloadObj = @{
+            contents = @(
+                @{
+                    parts = @(
+                        @{ text = "$sysPrompt`n`nTugas: $userPrompt" }
+                        @{
+                            inline_data = @{
+                                mime_type = 'image/png'
+                                data      = $ImageBase64
+                            }
+                        }
+                    )
+                }
+            )
+        }
+        $url = "https://generativelanguage.googleapis.com/v1beta/models/$($Model):generateContent"
+    }
+    else {
+        $payloadObj = @{
+            model              = $Model
+            store              = $false
+            system_instruction = $sysPrompt
+            input              = @(
+                @{
+                    type = 'text'
+                    text = $userPrompt
+                }
+                @{
+                    type      = 'image'
+                    data      = $ImageBase64
+                    mime_type = 'image/png'
+                }
+            )
+        }
+        $url = 'https://generativelanguage.googleapis.com/v1beta/interactions'
     }
 
     $jsonBody = $payloadObj | ConvertTo-Json -Depth 10 -Compress
-    $url = 'https://generativelanguage.googleapis.com/v1beta/interactions'
-    return [QuickAnalyzerV2.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
+    return [QuickAnalyzerV3.NativeHelper]::PostJsonAsync($url, $ApiKey, $jsonBody)
 }
 
 function Parse-GeminiResponse {
     param(
         [Parameter(Mandatory = $true)]
-        [QuickAnalyzerV2.HttpResult]$Result
+        [QuickAnalyzerV3.HttpResult]$Result
     )
 
     if ($Result.Success) {
         try {
             $parsed = $Result.Body | ConvertFrom-Json
-            if ($parsed.status -eq 'failed') {
+            if ($parsed.PSObject.Properties['status'] -and $parsed.status -eq 'failed') {
                 $failMsg = 'Permintaan gagal diproses oleh Gemini.'
                 if ($parsed.errors) {
                     $failMsg = ($parsed.errors | ConvertTo-Json -Compress)
@@ -689,6 +727,8 @@ function Parse-GeminiResponse {
             }
 
             $texts = New-Object System.Collections.Generic.List[string]
+
+            # Interactions API format (steps -> model_output -> content)
             if ($parsed.PSObject.Properties['steps'] -and $parsed.steps) {
                 foreach ($step in $parsed.steps) {
                     if ($step.type -eq 'model_output' -and $step.content) {
@@ -701,10 +741,24 @@ function Parse-GeminiResponse {
                 }
             }
 
+            # Fallback outputs array format
             if ($texts.Count -eq 0 -and $parsed.PSObject.Properties['outputs'] -and $parsed.outputs) {
                 foreach ($out in $parsed.outputs) {
                     if ($out.PSObject.Properties['text'] -and -not [string]::IsNullOrEmpty($out.text)) {
                         $texts.Add($out.text)
+                    }
+                }
+            }
+
+            # generateContent format (candidates -> content -> parts, used by Gemma)
+            if ($texts.Count -eq 0 -and $parsed.PSObject.Properties['candidates'] -and $parsed.candidates -and $parsed.candidates.Count -gt 0) {
+                $parts = $parsed.candidates[0].content.parts
+                foreach ($part in $parts) {
+                    if ($part.PSObject.Properties['thought'] -and $part.thought -eq $true) {
+                        continue
+                    }
+                    if ($part.PSObject.Properties['text'] -and -not [string]::IsNullOrEmpty($part.text)) {
+                        $texts.Add($part.text)
                     }
                 }
             }
@@ -718,7 +772,7 @@ function Parse-GeminiResponse {
 
             return @{
                 Ok    = $false
-                Error = "Respons Gemini kosong (status: $($parsed.status))."
+                Error = 'Respons model kosong atau tidak dikenali.'
             }
         }
         catch {
@@ -770,10 +824,10 @@ $workArea = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $winW = 320
 $winH = 215
 
-$form = New-Object QuickAnalyzerV2.HotkeyMainForm
-$form.Text = 'Quick Analyzer'
+$form = New-Object QuickAnalyzerV3.HotkeyMainForm
+$form.Text = 'Quick Analyzer • Siap'
 $form.Size = New-Object System.Drawing.Size($winW, $winH)
-$form.MinimumSize = New-Object System.Drawing.Size(260, 160)
+$form.MinimumSize = New-Object System.Drawing.Size(270, 165)
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 $form.Location = New-Object System.Drawing.Point(($workArea.Right - $winW - 16), ($workArea.Bottom - $winH - 16))
 $form.TopMost = $true
@@ -791,32 +845,40 @@ $pnlTop.BackColor = [System.Drawing.Color]::FromArgb(15, 23, 42)
 $btnCapture = New-Object System.Windows.Forms.Button
 $btnCapture.Text = 'Capture (PrtSc)'
 $btnCapture.Location = New-Object System.Drawing.Point(6, 4)
-$btnCapture.Size = New-Object System.Drawing.Size(114, 24)
+$btnCapture.Size = New-Object System.Drawing.Size(98, 24)
 $btnCapture.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCapture.BackColor = [System.Drawing.Color]::FromArgb(2, 132, 199)
 $btnCapture.ForeColor = [System.Drawing.Color]::White
-$btnCapture.Font = New-Object System.Drawing.Font('Segoe UI', 8.5, [System.Drawing.FontStyle]::Bold)
+$btnCapture.Font = New-Object System.Drawing.Font('Segoe UI', 8, [System.Drawing.FontStyle]::Bold)
 $btnCapture.FlatAppearance.BorderSize = 0
 $pnlTop.Controls.Add($btnCapture)
 
-$lblStatus = New-Object System.Windows.Forms.Label
-$lblStatus.Text = 'Siap'
-$lblStatus.Location = New-Object System.Drawing.Point(126, 8)
-$lblStatus.Size = New-Object System.Drawing.Size(120, 18)
-$lblStatus.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
-$lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(56, 189, 248)
-$lblStatus.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
-$pnlTop.Controls.Add($lblStatus)
+$cmbModel = New-Object System.Windows.Forms.ComboBox
+$cmbModel.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$cmbModel.Location = New-Object System.Drawing.Point(108, 4)
+$cmbModel.Size = New-Object System.Drawing.Size(($form.ClientSize.Width - 166), 24)
+$cmbModel.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+$cmbModel.DropDownWidth = 230
+$cmbModel.MaxDropDownItems = 12
+$cmbModel.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
+$cmbModel.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
+$cmbModel.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$cmbModel.Font = New-Object System.Drawing.Font('Segoe UI', 8.25)
+foreach ($m in $freeTierModels) {
+    [void]$cmbModel.Items.Add($m)
+}
+$cmbModel.SelectedIndex = 0
+$pnlTop.Controls.Add($cmbModel)
 
 $btnCopy = New-Object System.Windows.Forms.Button
 $btnCopy.Text = 'Copy'
-$btnCopy.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 56), 4)
-$btnCopy.Size = New-Object System.Drawing.Size(50, 24)
+$btnCopy.Location = New-Object System.Drawing.Point(($form.ClientSize.Width - 52), 4)
+$btnCopy.Size = New-Object System.Drawing.Size(46, 24)
 $btnCopy.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
 $btnCopy.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $btnCopy.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $btnCopy.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
-$btnCopy.Font = New-Object System.Drawing.Font('Segoe UI', 8.5)
+$btnCopy.Font = New-Object System.Drawing.Font('Segoe UI', 8.25)
 $btnCopy.FlatAppearance.BorderSize = 0
 $btnCopy.Enabled = $false
 $pnlTop.Controls.Add($btnCopy)
@@ -852,7 +914,7 @@ $txtAnswer.BackColor = [System.Drawing.Color]::FromArgb(30, 41, 59)
 $txtAnswer.ForeColor = [System.Drawing.Color]::FromArgb(248, 250, 252)
 $txtAnswer.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $txtAnswer.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-$txtAnswer.Text = "Tekan PrtSc atau klik Capture untuk memilih area layar.`r`nModel: gemini-4-hydrogen"
+$txtAnswer.Text = "Tekan PrtSc atau klik Capture.`r`nPilih model Free Tier di bar atas bila kuota salah satu model sedang limit."
 $pnlBody.Controls.Add($txtAnswer)
 
 $form.Controls.Add($pnlBody)
@@ -866,15 +928,17 @@ $submitAnalysis = {
     if ([string]::IsNullOrWhiteSpace($state.LastImageBase64)) { return }
     if ($state.CurrentTask -ne $null -and -not $state.CurrentTask.IsCompleted) { return }
 
-    $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(250, 204, 21)
-    $lblStatus.Text = 'Analisis...'
+    $selectedModel = [string]$cmbModel.SelectedItem
+    $form.Text = 'Quick Analyzer • Analisis...'
     $btnCapture.Enabled = $false
+    $cmbModel.Enabled = $false
     $btnCopy.Enabled = $false
-    $txtAnswer.Text = 'Mengirim ke Gemini...'
+    $txtAnswer.Text = "Mengirim ke $selectedModel..."
 
     $state.RequestStarted = Get-Date
     $state.CurrentTask = Start-GeminiAnalysisTask `
         -ApiKey $state.ApiKey `
+        -Model $selectedModel `
         -ImageBase64 $state.LastImageBase64 `
         -CustomPrompt $txtPrompt.Text
 
@@ -891,18 +955,17 @@ $pollTimer.Add_Tick({
 
     $parsed = Parse-GeminiResponse -Result $res
     $btnCapture.Enabled = $true
+    $cmbModel.Enabled = $true
 
     if ($parsed.Ok) {
         $txtAnswer.Text = ($parsed.Text -replace "\r?\n", "`r`n")
         $btnCopy.Enabled = $true
-        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
-        $lblStatus.Text = ("{0:N1} dtk" -f $elapsed)
+        $form.Text = ("Quick Analyzer • {0:N1} dtk" -f $elapsed)
     }
     else {
         $txtAnswer.Text = "Error: $($parsed.Error)"
         $btnCopy.Enabled = $false
-        $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-        $lblStatus.Text = 'Error'
+        $form.Text = 'Quick Analyzer • Error'
     }
 })
 
@@ -930,7 +993,7 @@ $invokeCapture = {
                 $g.Dispose()
             }
 
-            $overlay = New-Object QuickAnalyzerV2.SnipOverlayForm($screenBmp, $vBounds)
+            $overlay = New-Object QuickAnalyzerV3.SnipOverlayForm($screenBmp, $vBounds)
             try {
                 $dlgResult = $overlay.ShowDialog()
                 if ($dlgResult -eq [System.Windows.Forms.DialogResult]::OK -and $null -ne $overlay.SelectedBitmap) {
@@ -970,6 +1033,12 @@ $invokeCapture = {
 
 $btnCapture.Add_Click($invokeCapture)
 
+$cmbModel.Add_SelectedIndexChanged({
+    if ($null -ne $state.LastImageBase64 -and ($state.CurrentTask -eq $null -or $state.CurrentTask.IsCompleted)) {
+        & $submitAnalysis
+    }
+})
+
 $txtPrompt.Add_KeyDown({
     param($sender, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter -and $null -ne $state.LastImageBase64) {
@@ -981,13 +1050,11 @@ $txtPrompt.Add_KeyDown({
 $btnCopy.Add_Click({
     if (-not [string]::IsNullOrWhiteSpace($txtAnswer.Text)) {
         try {
-            [QuickAnalyzerV2.NativeHelper]::SetClipboardText($txtAnswer.Text)
-            $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(74, 222, 128)
-            $lblStatus.Text = 'Disalin'
+            [QuickAnalyzerV3.NativeHelper]::SetClipboardText($txtAnswer.Text)
+            $form.Text = 'Quick Analyzer • Disalin'
         }
         catch {
-            $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(248, 113, 113)
-            $lblStatus.Text = 'Gagal copy'
+            $form.Text = 'Quick Analyzer • Gagal copy'
         }
     }
 })
@@ -997,9 +1064,9 @@ $form.Add_HotkeyPressed({
 })
 
 $form.Add_Shown({
-    [QuickAnalyzerV2.NativeHelper]::SetCueBanner($txtPrompt.Handle, 'Instruksi / tanya ulang (Enter)...')
+    [QuickAnalyzerV3.NativeHelper]::SetCueBanner($txtPrompt.Handle, 'Instruksi / tanya ulang (Enter)...')
     if (-not $form.IsHotkeyActive) {
-        $lblStatus.Text = 'Klik Capture'
+        $form.Text = 'Quick Analyzer • Klik Capture'
     }
 })
 
